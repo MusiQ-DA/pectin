@@ -676,6 +676,55 @@ disabled). The panel's MADCTL register can flip/mirror but is not a general
   the panel off/on via DCS `0x28`/`0x10` plus backlight off/on (and re-run the
   backlight re-detect on unblank).
 
+## Keyboard, trackball and special buttons
+
+The uConsole keyboard is an internal USB composite device `feed:0000`
+(Clockwork uConsole Keyboard) behind the onboard USB hub. On Linux it
+enumerates as:
+
+- a standard boot/report-ID 6 keyboard (page 0x07), with LED output;
+- a standard mouse/trackball interface (report IDs 2 and 7, relative X/Y and
+  wheel/AC Pan);
+- a System Control collection (page 0x01 usages around power/sleep/wake);
+- a Consumer Control collection (page 0x0c: media/volume and similar keys);
+- a vendor-defined interface (page 0xff31, usage 0x75, 32-byte reports),
+  likely used for keyboard configuration/backlight control.
+
+Most of this is standard USB HID and should work with macOS's Apple HID stack
+through Pectin's USB path without a custom driver. The likely gaps are the
+uConsole-specific keys: brightness keys (which need to reach the DSI
+backlight), power/sleep keys (which should use the same macOS power-key policy
+as `PectinPi5PowerButton`), and any keyboard-backlight or vendor keys on the
+0xff31 interface.
+
+**Layer choice.**
+
+1. **Do not use a userspace remapper** (Karabiner/hidutil/etc.): it would not
+   work at the login window or during Setup Assistant, and conflicts with
+   Pectin's no-extra-utilities design.
+2. **Prefer a small kernel HID translation layer** in Pectin's kext, alongside
+   the existing HID services. Keep standard keyboard/trackball usages
+   untouched so macOS applies its normal layout/modifier handling. For the
+   special delta, translate the uConsole HID usages/report IDs into native
+   macOS events: brightness to the DSI backlight path, power/system-control to
+   the existing Consumer/Power HID event path, and keyboard backlight to the
+   vendor output report. This works before login and survives OS updates
+   without flashing the keyboard.
+3. **Keyboard MCU/QMK firmware is the fallback/tooling option**, not the
+   primary integration. Remapping the internal keyboard firmware (e.g. a QMK
+   port for uConsole) can make keys emit standard macOS-friendly usages and
+   is useful for layout/Fn-layer changes, but flashing the MCU is riskier for
+   users and cannot by itself implement macOS display-brightness policy or
+   integrate with Pectin's backlight driver.
+
+Before coding the mapping table, capture the actual usages on the device:
+press every special key/Fn combination while reading the HID reports on Linux
+(`evtest`/hidraw on the `feed:0000` interfaces) and record the report ID,
+usage page/usage, and desired macOS action. Keep the mapping table small,
+data-driven and host-testable; unknown usages must pass through unchanged.
+Trackball buttons and scroll should remain standard mouse HID; if a button is
+unmapped, expose it as a normal mouse button rather than a custom control.
+
 ## Integration order in `root_search.cpp`
 
 Proposed boot order (only when the AXP probe succeeds):
