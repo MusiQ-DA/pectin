@@ -17,6 +17,7 @@ bool debug_write(const void *data, uint32_t bytes) noexcept;
 
 bool register_service() noexcept;
 bool is_online() noexcept;
+uint32_t diag_code() noexcept;
 /* Called once IOFindBSDRoot has resolved the root device: publishes any boot-time data card
  * that was held back so the boot disk keeps disk0, and starts the SD_CDET_N hot-plug monitor. */
 void root_device_resolved() noexcept;

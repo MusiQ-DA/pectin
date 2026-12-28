@@ -284,8 +284,6 @@ bool init() noexcept {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
         debug_log("uconsole: rails ok");
     }
-    /* Visible bring-up signal: two backlight blinks mean the kernel reached uConsole init. */
-    signal_stage(2u);
     (void)refresh_battery();
     (void)kpi_IOCreateThread(batteryWorker, nullptr);
     return true;
