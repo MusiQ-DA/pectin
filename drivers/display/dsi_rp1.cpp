@@ -159,7 +159,9 @@ void enableDpiClock() noexcept {
     g.clocks.wr32(dsi::kClkMipi1DpiDivInt, divider.div_int);
     g.clocks.wr32(dsi::kClkMipi1DpiDivFrac, divider.div_frac_reg);
     ctrl = g.clocks.rd32(dsi::kClkMipi1DpiCtrl);
-    g.clocks.wr32(dsi::kClkMipi1DpiCtrl, (ctrl & ~dsi::kClkCtrlAuxSrcMask) | dsi::kClkCtrlEnable);
+    /* DPI clock parent is AUX source 0 (PLL_SYS): SRC must be AUX_SEL (1). */
+    g.clocks.wr32(dsi::kClkMipi1DpiCtrl,
+                  (ctrl & ~(dsi::kClkCtrlAuxSrcMask | 0x1fu)) | 1u | dsi::kClkCtrlEnable);
     platform::dsb_sy();
 }
 
@@ -224,6 +226,7 @@ bool panelInit() noexcept {
     klog("[pectin:uconsole] panel ID pin %s -> assuming %s panel\n",
          pin_high ? "high" : "low",
          variant == panel_cwu50::Variant::old_panel ? "old" : "new");
+    uconsole::debug_log(pin_high ? "dsi: id pin high (old)" : "dsi: id pin low (new)");
 
     if (panel_cwu50::resetPinCycled(variant)) {
         configureOutputPin(uconsole::kPanelResetPin, true);
@@ -320,8 +323,10 @@ bool hostInit() noexcept {
     // Match rp1-dsi order: host registers first, then PHY PLL/reset, then lock/start.
     dphyInit();
 
-    if (!waitFor([]() noexcept { return (g.host.rd32(dsi::kDsiPhyStatus) & 1u) != 0u; }, 16384u, 10u))
+    if (!waitFor([]() noexcept { return (g.host.rd32(dsi::kDsiPhyStatus) & 1u) != 0u; }, 16384u, 10u)) {
         klog("[pectin:uconsole] DSI PLL lock timeout\n");
+        uconsole::debug_log("dsi: pll lock timeout");
+    }
 
     g.host.wr32(dsi::kDsiLpclkCtrl, 1u);
     g.host.wr32(dsi::kDsiPhyTstCtrl0, 0x2u);
@@ -334,6 +339,7 @@ bool hostInit() noexcept {
         }, 1024u, 10u)) {
         klog("[pectin:uconsole] DSI lane stop-state timeout (PHY_STATUS=0x%08x)\n",
              g.host.rd32(dsi::kDsiPhyStatus));
+        uconsole::debug_log("dsi: lane timeout");
         return false;
     }
     return true;
