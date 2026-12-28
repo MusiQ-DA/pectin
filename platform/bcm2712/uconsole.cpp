@@ -173,7 +173,7 @@ bool enableRails() noexcept {
     if (!updateReg(axp228::kRegDcdc3V, axp228::kDcdc3Mask, axp228::kDcdc3Sel1800mV)) return false;
     if (!updateReg(axp228::kRegAldo1V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;
     if (!updateReg(axp228::kRegAldo2V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;
-    if (!updateReg(axp228::kRegAldo3V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;
+    if (!updateReg(axp228::kRegAldo3V, axp228::kAldoMask, 0x0bu)) return false;
     // The always-on carrier ext-3v3 rails (DLDO2/3/4) power the microSD slot and
     // backlight; AXP defaults them to 0.7 V, so program 3.3 V before enabling.
     if (!updateReg(axp228::kRegDldo2V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;

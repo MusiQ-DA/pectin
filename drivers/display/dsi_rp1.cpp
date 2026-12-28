@@ -252,40 +252,25 @@ bool panelInit() noexcept {
         delayMs(panel_cwu50::kResetHoldMs);
     }
 
-    // Try Linux's HS command path first, then fall back to LP commands if the
-    // panel does not answer DCS read in HS.
-    bool lp = false;
-    bool id_ok = false;
+    /* Send the complete panel bring-up in LP command mode. The old cwu50 does
+     * not reliably answer DCS reads, so use reads only as a log hint. */
+    setLpCommands(true);
+    (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
+    if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
+    delayMs(panel_cwu50::kSlpOutWaitMs);
+    (void)dcsWrite(0xE0u, 0x00u, true);
     uint8_t id[3]{};
-    for (unsigned attempt = 0; attempt < 2u && !id_ok; ++attempt) {
-        lp = (attempt == 1u);
-        setLpCommands(lp);
-        (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
-        if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) continue;
-        delayMs(panel_cwu50::kSlpOutWaitMs);
-        (void)dcsWrite(0xE0u, 0x00u, true);
-        id_ok = dcsRead(dsi::kPanelIdRegister, id, sizeof(id));
-        if (id_ok) break;
-        uconsole::debug_log(lp ? "dsi: id failed in lp" : "dsi: id failed in hs");
-    }
-    if (id_ok) {
+    if (dcsRead(dsi::kPanelIdRegister, id, sizeof(id))) {
         klog("[pectin:uconsole] panel DCS id %02x %02x %02x -> %s panel\n", id[0], id[1], id[2],
              panel_cwu50::variantFromId(id[0]) == panel_cwu50::Variant::new_panel ? "new" : "old");
         variant = panel_cwu50::variantFromId(id[0]);
         uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "dsi: panel new" : "dsi: panel old");
-        uconsole::debug_log(lp ? "dsi: panel lp mode" : "dsi: panel hs mode");
     } else {
         klog("[pectin:uconsole] panel DCS id read failed; keeping %s panel\n",
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
         uconsole::debug_log("dsi: panel id read failed");
-        logHex("dsi: cmdst", g.host.rd32(dsi::kDsiCmdPktStatus));
-        logHex("dsi: physt", g.host.rd32(dsi::kDsiPhyStatus));
-        logHex("dsi: mode", g.host.rd32(dsi::kDsiModeCfg));
-        logHex("dsi: pwr", g.host.rd32(dsi::kDsiPwrUp));
-        logHex("gpio: rio", g.rio.rd32(uconsole::kRioOut));
-        logHex("gpio: oe", g.rio.rd32(uconsole::kRioOe));
-        setLpCommands(false);
     }
+    uconsole::debug_log("dsi: panel lp init");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
@@ -301,6 +286,13 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
+    logHex("dsi: clkmgr", g.host.rd32(dsi::kDsiClkMgrCfg));
+    logHex("dsi: vidcfg", g.host.rd32(dsi::kDsiVidModeCfg));
+    logHex("dsi: tocnt", g.host.rd32(dsi::kDsiToCntCfg));
+    logHex("dsi: lpcmd", g.host.rd32(dsi::kDsiDpiLpCmdTim));
+    logHex("dsi: pck", g.host.rd32(dsi::kDsiPckhdlCfg));
+    logHex("dsi: phyif", g.host.rd32(dsi::kDsiPhyIfCfg));
+    logHex("dsi: genhdr", g.host.rd32(dsi::kDsiGenHdr));
     return true;
 }
 
@@ -398,6 +390,8 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
     g.dma.wr32(dsi::kDmaControl, d.control);
     platform::dsb_sy();
     const uint64_t addr = platform::phys_to_rp1_dma(phys);
+    logHex("fb: phys", static_cast<uint32_t>(phys));
+    logHex("fb: dma", static_cast<uint32_t>(addr));
     g.dma.wr32(dsi::kDmaStride, stride);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
