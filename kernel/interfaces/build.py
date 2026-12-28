@@ -73,6 +73,7 @@ SOURCES = [
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
     "hdmi_audio_iokit.cpp",
+    "rp1_audio_iokit.cpp",
     "eth_rp1_macb.cpp",
     "registry.cpp",
     "rp1.cpp",
@@ -362,7 +363,7 @@ def main() -> None:
     compact = {
         "header.cpp", "uconsole.cpp", "dsi_rp1.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp", "dwc2_host.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
-        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
+        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "rp1_audio_iokit.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
         "battery_uconsole.cpp", "brightness_uconsole.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp",

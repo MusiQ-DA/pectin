@@ -15,6 +15,7 @@
 #include "rp1.hpp"
 #include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
+#include "rp1_audio_output.hpp"
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
@@ -158,6 +159,7 @@ void finish_search(bool selected) {
     if (!selected) return;
 
     hdmi_audio::register_device();
+    rp1_audio::init();
     cam::init();
     dwc2_host::init();
 }

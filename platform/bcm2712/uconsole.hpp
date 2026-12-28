@@ -18,14 +18,17 @@ inline constexpr uint32_t kReservedI2c1SclPin = 3u; /* Linux overlay muxes 2/3 t
 inline constexpr uint32_t kPanelResetPin = 8u; /* cwu50 RESX, active low */
 inline constexpr uint32_t kBacklightPin = 9u;  /* OCP8178 EasyScale, active high */
 inline constexpr uint32_t kHpDetPin = 10u;     /* headphone detect, high = inserted */
-inline constexpr uint32_t kPaEnablePin = 11u;  /* AW8110 speaker amp enable */
+inline constexpr uint32_t kPaEnablePin = 11u;  /* enables both speaker amplifiers */
+inline constexpr uint32_t kPwm0Pin = 12u;      /* RP1 audio output, to AUDIO_R */
+inline constexpr uint32_t kPwm1Pin = 13u;      /* RP1 audio output, to AUDIO_L */
 
 /* Pins owned by the uConsole carrier and hidden from the 40-pin header API. */
 inline constexpr uint32_t pinBit(uint32_t n) noexcept { return n < 32u ? (1u << n) : 0u; }
 inline constexpr uint32_t kReservedMask =
     pinBit(kSdaPin) | pinBit(kSclPin) | pinBit(kIrqPin) | pinBit(kReservedI2c1SclPin) |
-    pinBit(kPanelResetPin) | pinBit(kBacklightPin) | pinBit(kHpDetPin) | pinBit(kPaEnablePin);
-static_assert(kReservedMask == 0x00000f0fu);
+    pinBit(kPanelResetPin) | pinBit(kBacklightPin) | pinBit(kHpDetPin) | pinBit(kPaEnablePin) |
+    pinBit(kPwm0Pin) | pinBit(kPwm1Pin);
+static_assert(kReservedMask == 0x00003f0fu);
 
 /* RP1 bank-0 GPIO / RIO / PADS offsets relative to RP1 BAR1. */
 inline constexpr uint64_t kGpioBank0Offset = 0x0d0000ULL;
@@ -96,9 +99,6 @@ bool read_battery(BatterySnapshot &out) noexcept;
 
 /* Acknowledge and decode the AXP228 PEK edge latches. */
 bool read_pek(bool &press, bool &release) noexcept;
-
-/* Drive the speaker amplifier enable high, the level it has under the vendor's Linux. */
-void enable_speaker() noexcept;
 
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;

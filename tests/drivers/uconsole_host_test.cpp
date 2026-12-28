@@ -373,7 +373,7 @@ void test_backlight() {
 }
 
 void test_pins() {
-    assert(uconsole::kReservedMask == 0x0f0fu);
+    assert(uconsole::kReservedMask == 0x3f0fu);
     assert(uconsole::pinBit(uconsole::kSdaPin) == 0x1u);
     assert(uconsole::pinBit(uconsole::kSclPin) == 0x2u);
     assert(uconsole::pinBit(uconsole::kIrqPin) == 0x4u);

@@ -49,6 +49,7 @@ the uConsole uses bank 0 pins only.
 | Backlight OCP8178 | RP1 GPIO9 (1-wire EasyScale) | GPIO bank 0 |
 | Headphone detect | RP1 GPIO10 | GPIO bank 0 |
 | Speaker amp enable | RP1 GPIO11 | GPIO bank 0 |
+| Speakers and headphone jack | RP1 GPIO12/13 | RP1 audio output (PWM) |
 | Panel DSI | RP1 DSI1 (4 lanes, 720×1280) | DMA `0x130000`, DSI host `0x134000`, MIPI CFG `0x138000` |
 | DSI clocks | RP1 clock manager | `0x18000`: MIPI1_CFG ctrl `0xd4`/div `0xd8`/sel `0xe0`; MIPI1_DPI ctrl `0x4030`/div_int `0x4034`/div_frac `0x4038`/sel `0x403c` |
 | DSI interrupt | RP1 MIPI1 (MSI) | route through `drivers/gpio/rp1_msi` mechanism |
@@ -86,8 +87,8 @@ Collected read-only from a running Debian 13 (trixie) ClockworkPi image
 - **Backlight:** max brightness 9, default 5; control on RP1 GPIO9, active high.
 - **GPIO ownership observed:** GPIO0/1 I²C, GPIO2 AXP IRQ, GPIO8 reset,
   GPIO9 backlight; GPIO10/11 are unclaimed in Linux (audio on this image uses
-  USB audio devices plus `rp1_aout`/`googlevoicehat-soundcard`; verify the
-  actual speaker/amp wiring before implementing audio).
+  USB audio devices plus `rp1_aout`/`googlevoicehat-soundcard`; the speakers are
+  wired to `rp1_aout`, see [Built-in audio](#built-in-audio)).
 - **Wi-Fi:** BCM4345/6 (CYW43455) via `brcmfmac`, so Pectin's CYW43455 path is
   the right target.
 - **NVMe:** tested with a Micron 2450 256 GB (MTFDKBA256TFK), 512 B logical
@@ -454,7 +455,7 @@ lose performance or responsiveness compared with upstream Pectin:
 | Thermal / fan | uConsole has no fan; sustained CM5 load in the closed case may throttle sooner than the reference Pi 5/CM5 IO board. | Keep Pectin's thermal monitoring/SMC keys, log throttling, and measure sustained clocks; this is a hardware limit, not a driver workaround. |
 | AXP Wi-Fi rails | If the CM5 wireless rails are enabled at the wrong voltage or current limit, Wi-Fi throughput/range can drop or the link can reset. | Preserve the Linux overlay's rail voltages/defaults; verify ALDO3/DLDO1/ELDO1–3 values and Wi-Fi throughput after enabling them. |
 | Kext size | New DSI/AXP/cursor code can crowd the fixed RX/RO windows and hurt instruction-cache locality or fail the build. | Measure headroom early, keep pure logic in host-tested headers, avoid new IOKit classes, and keep large tables in `.rodata`. |
-| Audio (follow-up) | RP1 I²S + AW8110 is separate; not on the display path, but audio DMA/interrupt load adds to the system budget. | Keep audio DMA buffers small/standard, avoid polling, and measure combined display+audio load later. |
+| Audio (follow-up) | RP1's audio output is not on the display path, but its DMA/interrupt load adds to the system budget. | Keep audio DMA buffers small/standard, avoid polling, and measure combined display+audio load later. |
 
 ### Hardware cursor
 
@@ -802,13 +803,40 @@ AppleUSBAudio drives. This has not been tried on hardware yet.
   frame. DWC2's descriptor DMA could avoid that, but not for split transactions.
   Without a stream or a waiting split, the interrupt is off.
 
-GPIO11, the speaker amplifier enable, is driven high when an audio output pipe
-opens, because that is its level under the vendor's Linux. It then stays high.
-Headphone detection (GPIO10) is not used: nothing verified shows that Linux mutes
-the speaker on insertion. It is also open whether the speaker is wired to this
-codec at all. The vendor's Linux configuration also routes RP1's audio output
-to GPIO12/13. If macOS plays without errors but the speaker is silent,
-look there first.
+The uConsole's speakers and headphone jack are not wired to this codec.
+
+### Built-in audio
+
+[rp1_audio.hpp](../drivers/audio/rp1_audio.hpp) and
+[rp1_audio_iokit.cpp](../drivers/audio/rp1_audio_iokit.cpp) publish the speakers and
+the headphone jack as "Built-in Output": stereo, 16 bits, 48 kHz, with volume and
+mute. They run only on a uConsole. This has not been tried on hardware yet.
+
+By [ClockworkPi's schematic](https://github.com/clockworkpi/uConsole/tree/master/assets/schematics)
+(mainboard V3.14), GPIO12 and GPIO13 carry RP1's PWM audio through a buffer and a
+low-pass filter to both amplifiers and to the jack. `ALDO1` powers the buffer.
+
+- **Channels.** RP1 sends the left channel to GPIO12, which the schematic wires to
+  `AUDIO_R`. The driver therefore sets RP1's channel swap. Linux does not.
+- **Clocks.** The audio PLL runs at 1,536 MHz, and a tenth of that clocks the output:
+  48 kHz × 40 × 80. The PLLs of the display are not touched. If RP1's DMA clock is
+  off, it runs from the system PLL's existing 100 MHz output, or else from the crystal.
+- **DMA.** RP1's DMA controller reads the buffer that IOAudioFamily writes, as a ring
+  of eight blocks. One interrupt per block, 47 a second, renews the ring and takes
+  the time stamp when it wraps. Linux instead starts one transfer per period, which
+  leaves a gap to the 32-sample FIFO if the interrupt is late.
+- **Amplifiers.** GPIO11 is high only while something plays and no plug is in the
+  jack. The PWM signal stays at its centre level between playbacks, as on Linux, so
+  switching the amplifiers does not move it. The cost is that the output block and
+  its clock keep running.
+- **Headphones.** GPIO10 is high with a plug, as in ClockworkPi's
+  `audio_3.5_patch.py`. Without one, the jack's contact ties the pin to the left
+  channel, so the driver accepts a plug only if the pin stays high for 32 ms. Edges
+  wake it. If the header's GPIO interrupt is not available, it looks when playback
+  starts.
+
+The output has one volume for both speakers and headphones, and macOS does not show
+which of the two is in use.
 
 The likely gaps are the uConsole-specific keys: brightness keys (which need to reach the DSI
 backlight), power/sleep keys (which should use the same macOS power-key policy
@@ -895,8 +923,8 @@ Proposed boot order (only when the AXP probe succeeds):
    - `brightness::start()` publishes the panel's brightness control on uConsole.
 
 The USB codec needs no step of its own (see [USB audio](#usb-audio)). Audio from
-RP1 on GPIO12/13 would be a separate follow-up in `drivers/audio`. GPIO10/11 are
-reserved and `ALDO1` is enabled for either.
+RP1 on GPIO12/13 starts from `finish_search()` too (see
+[Built-in audio](#built-in-audio)). GPIO10–13 are reserved, and `ALDO1` powers it.
 
 ## Code layout and size budget
 
@@ -968,7 +996,7 @@ frame pacing/CPU load and DMA underflow; test on battery only and with USB-C
 power.
 
 **M5 — Audio and upstream readiness.**
-Add RP1 I²S/AW8110 audio separately; document limitations; run full host test
+Add the [built-in audio output](#built-in-audio) on RP1; document limitations; run full host test
 suite and hardware regression matrix; prepare upstream PR(s) with reference
 notes and acknowledgments.
 

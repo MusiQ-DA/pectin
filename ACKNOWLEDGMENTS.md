@@ -28,6 +28,10 @@ The driver for BCM2712’s internal USB 2.0 controller ([dwc2.hpp](drivers/usb/d
 
 The composition for the uConsole's panel ([writeback.hpp](drivers/display/writeback.hpp)) is an independent implementation. The registers of the MOP and the HVS and the order of the writes were checked against the `vc4` driver in [Raspberry Pi’s Linux kernel](https://github.com/raspberrypi/linux/tree/rpi-6.12.y/drivers/gpu/drm/vc4). No code was copied.
 
+## uConsole audio
+
+The driver for RP1's audio output ([rp1_audio.hpp](drivers/audio/rp1_audio.hpp)) is an independent implementation. Registers, their values and the start order were checked against [`rp1_aout`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/sound/soc/raspberrypi/rp1_aout.c), [`dw-axi-dmac`](https://github.com/raspberrypi/linux/tree/rpi-6.12.y/drivers/dma/dw-axi-dmac) and [`clk-rp1`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/clk/clk-rp1.c) in Raspberry Pi’s Linux kernel, the block interrupt bit against [Zephyr’s DMA driver](https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/dma/dma_dw_axi.c), and clocks and pins against Raspberry Pi’s RP1 datasheet. The wiring comes from [ClockworkPi’s schematic and scripts](https://github.com/clockworkpi/uConsole). No code was copied.
+
 ## Board pictures
 
 The picture of the Raspberry Pi 5 in [PectinTypes.bundle](platform/PectinTypes.bundle/) is rendered from Raspberry Pi’s [3D model](https://pip-assets.raspberrypi.com/categories/892-raspberry-pi-5/documents/RP-010082-CA-1-rpi-5%203D%20STEP%20-%20With%20Graphics%20large%20file.zip) (SHA-256 `1b38b554a317411bc60604f066ae004273e6c857778ecf997925ea0b56b44e0b`), copyright 2026 Raspberry Pi Ltd, under the [MIT license](third_party/licenses/raspberry-pi.txt), with a circle in place of the logo.
