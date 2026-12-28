@@ -221,14 +221,21 @@ Linux AXP20x drivers):
 | `0x40`–`0x45` | IRQ enable 1–6 |
 | `0x48`–`0x4d` | IRQ status 1–6 (read to acknowledge) |
 | `0x78`/`0x79` | battery voltage, 12-bit, 1.1 mV/LSB |
-| `0x7a`/`0x7b` | charge current, 0.5 mA/LSB |
-| `0x7c`/`0x7d` | discharge current, 0.5 mA/LSB |
-| `0x82`/`0x83` | ADC enable 1/2 (ensure battery voltage/current ADC bits are on) |
+| `0x7a`/`0x7b` | charge current, 12-bit, 1 mA/LSB |
+| `0x7c`/`0x7d` | discharge current, 12-bit, 1 mA/LSB |
+| `0x82`/`0x83` | ADC enable 1/2; Pectin sets only `BIT(7)` battery voltage and `BIT(6)` battery current |
 | `0xb9` | fuel gauge: `BIT(7)` valid, `BITS(6:0)` percent |
 
 Bit positions and scaling must be verified against the AXP228 datasheet and the
 values Linux reads on this uConsole; the table is a checklist, not a license to
 hard-code unverified values.
+
+The battery scaling follows Linux's `axp22x_adc_scale()`: 1.1 mV and 1 mA per
+step. The 0.5 mA step used before belongs to the AXP20x family and would have
+halved the current. The high register holds bits 11:4 and the low register bits
+3:0. The fuel gauge is a plain percentage, without scaling. Linux read 4.12 V,
+about 1.1 A and 100 % while charging on this uConsole with the same conversion.
+No raw register dump exists to compare with.
 
 ### Regulators
 
@@ -272,35 +279,57 @@ keyboard events, statistics) plus two input backends:
 
 ### Battery telemetry and the macOS battery menu
 
-Pectin already publishes an `AppleSMC` subclass (`PectinPi5SMC`) with a key
-table (`drivers/sensors/smc_keys.hpp`), and macOS 27.2's stock
-`AppleSmartBatteryManager.kext` matches `IOProviderClass = AppleSMC`. That is
-the native path for a battery:
+Status: implemented and host-tested, not yet tested on a uConsole.
 
-1. Add a worker that polls AXP status/ADC every 100–250 ms (or on relevant AXP
-   interrupts): presence, AC/USB online, charging/discharging/full, battery
-   voltage, charge/discharge current, fuel-gauge percent and health flags.
-   Cache one consistent snapshot; never block SMC reads on a long I²C
-   transaction.
-2. Add battery SMC keys to `smc_keys.hpp`, active only when the AXP battery is
-   present: the standard AppleSmartBattery family (`B0AC` AC present, `B0AV`
-   voltage, `B0CC`/`B0CI` current, `B0FC` full charge capacity, `B0RM` remaining
-   capacity, `B0St` status, `B0TF` temperature, `B0CT` cycle count, and the
-   info/design keys the stock manager queries). **Verify the exact key names,
-   data types and units against AppleSmartBatteryManager 161.0.0 on 26B131**
-   before implementing; use the existing SMC request logging or inspect the
-   kext's key requests. Missing optional keys are safer than wrong ones.
-3. Battery design values from the uConsole battery: 6,700,000 µAh,
-   4.2 V max, 2.9 V min, 24.79 Wh, 2.1 A max charge current. `B0FC`/`B0RM`
-   can be derived from the fuel-gauge percent and design capacity; `B0AV` is
-   the AXP ADC reading. Report `B0TF` only if a real battery/PMIC temperature
-   source exists.
-4. Also publish raw `PectinBattery*` properties on a diagnostic node and log
-   transitions (`[pectin:axp]`) so bring-up does not depend on the SMC layer.
-5. Charging configuration: preserve the firmware/Linux-compatible charge
-   settings; do not disable charging or rewrite `0x33` blindly. If charging
-   control is added later, follow the overlay's 2.1 A / 4.2 V limits.
+`drivers/power/battery_uconsole.cpp` publishes `PectinBatteryProvider`, a
+subclass of Apple's `AppleCallbackPowerSourceProvider`. Apple's own
+`AppleCallbackPowerSource` kext matches it, opens it with a callback and
+publishes an `IOPMPowerSource`, which is what `powerd` looks for. The battery
+menu, System Settings and `pmset -g batt` all read from `powerd`.
 
+**Why not AppleSMC.** The earlier plan was to add battery keys to
+`PectinPi5SMC`. On 26B131 that cannot work:
+
+- `AppleSmartBatteryManager` does match `IOProviderClass = AppleSMC`, but the
+  bundle on disk has no executable and the kext is not in the kernel collection
+  that Pectin boots.
+- `PectinPi5SMC` also rejects matching by kernel drivers on purpose.
+
+The `B0AC`, `B0AV`, `B0CC`, `B0FC`, `B0RM` and `B0St` keys written for it had
+unverified names and types and no reader, so they are gone.
+
+**Alternatives.** Subclassing `IOPMPowerSource` directly would mean
+reimplementing the merging, type fixes and change notices that Apple's callback
+class already has. The callback class is in the kernel collection and has one
+method to implement.
+
+**What is reported.** Each update is a dictionary with these keys:
+
+| Key | Source |
+| --- | --- |
+| `BatteryInstalled` | `0x01` bit 5 |
+| `ExternalConnected`, `ExternalChargeCapable` | `0x00` bit 6 (AC-in available), or charging |
+| `IsCharging` | `0x00` bit 2 |
+| `FullyCharged` | external power, not charging and 100 % |
+| `CurrentCapacity`, `MaxCapacity` | fuel gauge percent, 100 |
+| `Voltage` | battery ADC, mV |
+| `Amperage` | charge ADC (positive) or discharge ADC (negative), mA |
+
+Cycle count, temperature, health, design capacity and time remaining are not
+sent, because the AXP228 does not report them. macOS may show its own estimate
+of the time remaining.
+
+- A present battery with an invalid fuel gauge reading produces no update.
+  Sending 0 % could make macOS shut down.
+- The provider is created only after a battery has been measured. A uConsole
+  without cells, and every other board, has no power source at all.
+- One thread reads the AXP228 every 5 seconds. It sends an update when the state
+  or percentage changes, and voltage and current every 30 seconds. Apple's
+  callback copies the dictionary and returns, so no client waits for I²C and no
+  interrupt handler uses it.
+- The charger registers, including `0x33`, are never written.
+
+### Power off and restart
 ### Power off and restart
 
 macOS shutdown calls `systemWillShutdown` on services in the power plane
@@ -429,10 +458,9 @@ lose performance or responsiveness compared with upstream Pectin:
 | HiDPI / scaling | Pectin advertises 2× HiDPI modes. A 720×1280 panel at 2× canvas (1440×2560) quadruples compositing pixels and can force GPU scaling/copy paths. | Default to 1:1 720×1280 (native 1×), verify WindowServer's chosen canvas and `SetCanvasSize`; only enable 2× HiDPI if the user selects it, and measure GPU cost. |
 | GPU cursor load | A high-rate pointer can trigger many tiny V3D jobs; cursor jobs share the GPU with WindowServer and can add latency or keep clocks high. | Coalesce to one cursor composite per frame, priority-queue cursor work, measure latency and GPU busy time under load. |
 | DSI DMA bandwidth/QoS | RP1 DSI DMA reads ~221 MB/s continuously; heavy GPU/NVMe/USB traffic could starve it and cause underflow/tearing. | Use Linux's QOS/high-water values initially, keep 64-byte-aligned stride, watch `DPI_DMA_PANICS`/underflow counters under combined load, tune high-water/QOS if needed. |
-| AXP228 bit-banged I²C | Polling battery/status with a 100 kHz bit-bang bus can spin CPU, hold a lock, or mask interrupts if done naively. | Run polling in a low-priority worker (4–10 Hz, or on AXP interrupts), keep interrupts enabled except short START/STOP critical sections, cache one snapshot, and never touch I²C inside the AppleSMC key-read path. |
+| AXP228 bit-banged I²C | Polling battery/status with a 100 kHz bit-bang bus can spin CPU, hold a lock, or mask interrupts if done naively. | Run polling in a low-priority worker (every 5 s), keep interrupts enabled, and never touch I²C from a client or interrupt path. |
 | Power-button / PEK | Polling GPIO2 at high rate wakes the CPU; I²C in the ISR would block. | Use the RP1 GPIO/MSI interrupt to wake a worker; no polling in steady state; decode PEK edges and debounce in the worker. |
-| Backlight updates | Dragging the brightness slider can issue many OCP8178 frames; each frame masks interrupts for ~1 ms. | Coalesce to the latest requested level (one frame per update interval/frame), skip unchanged levels, and keep the interrupt-masked window to one EasyScale frame. |
-| AppleSMC battery keys | AppleSmartBatteryManager may read many keys repeatedly; doing AXP I²C per key would stall the battery menu and other SMC clients. | SMC reads return the cached snapshot only; the worker refreshes it asynchronously. Verify key-read latency and that no I²C lock is taken in the SMC client path. |
+| Backlight updates | Dragging the brightness slider can issue many OCP8178 frames; each frame is about 1 ms of bit-banging. | Fades are finer than the ten levels, so unchanged levels are skipped. |
 | Thermal / fan | uConsole has no fan; sustained CM5 load in the closed case may throttle sooner than the reference Pi 5/CM5 IO board. | Keep Pectin's thermal monitoring/SMC keys, log throttling, and measure sustained clocks; this is a hardware limit, not a driver workaround. |
 | AXP Wi-Fi rails | If the CM5 wireless rails are enabled at the wrong voltage or current limit, Wi-Fi throughput/range can drop or the link can reset. | Preserve the Linux overlay's rail voltages/defaults; verify ALDO3/DLDO1/ELDO1–3 values and Wi-Fi throughput after enabling them. |
 | Kext size | New DSI/AXP/cursor code can crowd the fixed RX/RO windows and hurt instruction-cache locality or fail the build. | Measure headroom early, keep pure logic in host-tested headers, avoid new IOKit classes, and keep large tables in `.rodata`. |
@@ -600,14 +628,14 @@ sequence when coming from off.
 
 - Implement a bit-bang encoder as a pure header: `enter_onewire()`,
   `write_byte()`, `set_level(0..9)`, with a small timing abstraction so the
-  sequence can be host-tested. Use `now_usec()` busy waits and mask interrupts
-  around each frame (the whole frame is ~1 ms) to avoid preemption glitches.
+  sequence can be host-tested. The frame is timed with busy waits. Interrupts
+  stay enabled, so a long preemption inside a frame can still garble it.
 - The first enable after power-up needs the re-detect sequence; steady-state
   brightness changes only send a data frame (no visible flash). Re-detect only
   when coming from level 0/blank.
-- Default brightness: level 5 (Linux overlay `default-brightness = 5`). Expose
-  levels 0–9 through macOS brightness selectors; map 0.0–1.0 fixed-point to the
-  table and report the actual level back.
+- The panel comes up at level 9 until macOS sets a level. Levels 1–9 are
+  available to the user and level 0 is for blanking, see
+  [Brightness](#brightness).
 - Set GPIO9 to GPIO function (SYS_RIO), output; ensure the latch starts at the
   off level before enabling output.
 
@@ -673,14 +701,57 @@ disabled). The panel's MADCTL register can flip/mirror but is not a general
   fallback if internal-panel mode introduces clamshell/lid behavior. Verify
   `DisplayCount=1`, `DisplayWidth/Height`, `DPTimingModeId`, and
   `GetDigitalOutState=1`.
-- Brightness: implement the existing IOMobileFramebuffer user-client selectors
-  `66` (`SPLCSetBrightness`) and `67` (`SPLCGetBrightness`) in the uConsole
-  backend, mapping fixed-point 0..1 to OCP8178 levels 0..9. Also accept
-  selector `50` (`SetBrightnessCorrection`) as a no-op and check whether
-  corebrightnessd uses `IODisplay`/SPLC on this path; log the first brightness
-  calls to confirm. `RequestPowerChange` (selector 12) / blanking must turn
-  the panel off/on via DCS `0x28`/`0x10` plus backlight off/on (and re-run the
-  backlight re-detect on unblank).
+- `RequestPowerChange` (selector 12) / blanking must turn the panel off/on via
+  DCS `0x28`/`0x10` plus backlight off/on. Today it only switches the backlight.
+
+### Brightness
+
+Status: implemented and host-tested, not yet tested on a uConsole.
+
+`drivers/display/brightness_uconsole.cpp` publishes `PectinDisplayBrightness`, an
+`IOHIDDevice` that follows the USB Monitor Control class: usage `0x80/0x01` with
+one 16-bit feature element, VESA Virtual Controls Brightness (`0x82/0x10`).
+
+This is the path on 26B131, found by disassembly:
+
+1. The slider and the brightness keys go through DisplayServices to
+   corebrightnessd. For a display managed by SkyLight it needs `MinNits` and
+   `MaxNits` capabilities.
+2. SkyLight and QuartzCore pass the target in nits with the frame swap to
+   IOMobileFramebuffer.framework.
+3. That framework only acts if it has bound a control from
+   BrightnessControl.framework to the framebuffer. For an external display the
+   control's container ID must equal `DisplayContainerID`.
+4. BrightnessControl's HID back end matches usage `0x80/0x01` and reads
+   `kUSBContainerID`. `PectinDisplayBrightness` carries the UUID that the
+   framebuffer already has.
+
+`external` and `primary` therefore stay as they are.
+
+**Alternatives.**
+
+- The `SPLCSetBrightness` and `SPLCGetBrightness` selectors (66 and 67) are not
+  part of this path. Their uConsole mapping is gone and they behave as on the
+  Pi 5 again.
+- The backlight back end (`IODisplayParameters`, `backlight-control`) describes
+  itself as built in, and has no container ID. It binds only to a framebuffer
+  with `external` false, which also changes how macOS treats the panel and may
+  turn on clamshell behavior.
+- The paravirtual back end starts only when macOS sees a virtual machine. Pectin
+  reports `kern.hv_vmm_present` as 0 to WindowServer and to the brightness
+  service, see [runtime.md](runtime.md).
+
+**Scale.** The panel's luminance has not been measured. The range of 16 to 500
+nits is nominal: 500 is what QuartzCore assumes when a display does not state
+its maximum, and the levels in between follow the OCP8178 table. macOS writes
+hundredths of a nit, and the driver picks the nearest of levels 1 to 9. The
+slider never reaches level 0, so it cannot switch the backlight off. After
+blanking, the level that the user chose comes back.
+
+**Open.** Whether WindowServer binds the control on the uConsole, and how nine
+steps look during a fade. `hidutil list` and `ioreg -c IOHIDDevice` should show
+the device, and the startup log shows `bright get` and `bright set` on the first
+read and write.
 
 ## Keyboard, trackball and special buttons
 
@@ -737,14 +808,43 @@ as `PectinPi5PowerButton`), and any keyboard-backlight or vendor keys on the
    users and cannot by itself implement macOS display-brightness policy or
    integrate with Pectin's backlight driver.
 
-Before coding the mapping table, capture the actual usages on the device:
-press every special key/Fn combination while reading the HID reports on Linux
-(`evtest`/hidraw on the `feed:0000` interfaces) and record the report ID,
-usage page/usage, and desired macOS action. Keep the mapping table small,
-data-driven and host-testable; unknown usages must pass through unchanged.
-Trackball buttons and scroll should remain standard mouse HID; if a button is
-unmapped, expose it as a normal mouse button rather than a custom control.
+**Status: open, no code.** The usages that the special keys send were never
+captured. The Linux facts show only which interfaces and collections exist. A
+mapping table would be a guess, so there is none.
 
+macOS handles the standard usages without help from Pectin: Consumer Brightness
+Increment and Decrement (`0x0c/0x6f` and `0x0c/0x70`), volume and media keys, and
+System Power and Sleep. If the keyboard sends the standard brightness usages, they
+should drive the control described under [Brightness](#brightness).
+
+What to capture on the uConsole:
+
+1. The report descriptor of each `feed:0000` interface. On Linux, copy
+   `/sys/class/hidraw/hidrawN/device/report_descriptor` for every matching
+   `hidrawN`, or run `hid-recorder` from hid-tools, which also prints it.
+2. The raw reports of every special key, one key at a time, press and release
+   separately. Run `hid-recorder` on all three interfaces at once, because one
+   key can use another interface than its neighbor. Cover each key alone, with Fn
+   and with Shift+Fn:
+   - brightness, volume, mute and keyboard backlight combinations
+   - the gamepad-style buttons and the direction keys
+   - the trackball button, the left and right mouse buttons, and Fn with the
+     trackball
+   - the power key, which is on the AXP228 and should produce no HID report
+3. For each: interface number, report ID, usage page, usage, value on press and
+   release, and whether it repeats while held. Note keys that send nothing: the
+   keyboard's microcontroller handles those itself.
+4. The action printed on the key, and the macOS action it should have.
+
+On a uConsole that already runs macOS, `hidutil list --matching
+'{"VendorID":0xfeed}'` and `ioreg -r -c IOHIDDevice -l` show the interfaces and
+the `ReportDescriptor` property. They do not show the reports.
+
+With this data, keep the mapping table small, data-driven and host-testable.
+Unknown usages must pass through unchanged. Trackball buttons and scrolling should
+remain standard mouse HID.
+
+## Integration order in `root_search.cpp`
 ## Integration order in `root_search.cpp`
 
 Proposed boot order (only when the AXP probe succeeds):
@@ -753,7 +853,7 @@ Proposed boot order (only when the AXP probe succeeds):
 2. `uconsole::probe()` in `discover_board()` after `mbox::init()`:
    - bit-bang probe AXP228; on success initialize AXP driver, enable rails
      (`DCDC3`, `ALDO1`, `ALDO2`, Wi-Fi rails), reserve GPIO0/1/2/8/9/10/11
-     from the header config, start PEK input and battery worker;
+     from the header config, enable PEK events and the battery ADC;
    - on failure restore pins and continue as a normal CM5.
 3. `nvme::register_nvme()`, storage, RTC, etc. (existing).
 4. `connect_peripherals()`:
@@ -764,8 +864,8 @@ Proposed boot order (only when the AXP probe succeeds):
    - `wifi::probe()` runs after AXP enabled the Wi-Fi rails.
 5. `finish_search()`:
    - `pwrbtn::start()` selects the AXP PEK backend on uConsole;
-   - `smc::start()` publishes AppleSMC including battery keys when AXP battery
-     telemetry is available.
+   - `battery::start()` starts the battery worker on uConsole;
+   - `brightness::start()` publishes the panel's brightness control on uConsole.
 
 Audio (RP1 I²S on GPIO12/13, AW8110 on GPIO11, HP_DET GPIO10) is a separate
 follow-up in `drivers/audio`; reserve GPIO10/11 now, and enable `ALDO1` in the
@@ -785,7 +885,8 @@ AXP driver so audio bring-up only needs the RP1 I²S/amplifier path.
 | `drivers/display/backlight_ocp8178.hpp` | EasyScale waveform/level table, host-testable |
 | `drivers/display/cursor_gpu.hpp/.cpp` | reuse `cursor::Snapshot`; TFU patch/restore + CLE blend job, per-buffer cursor state |
 | `drivers/display/display_uconsole.hpp/.cpp` | display backend: framebuffer, swap/vsync, brightness, V3D GPU cursor integration |
-| `drivers/sensors/smc_keys.hpp` | add AXP battery keys behind a battery-present predicate |
+| `drivers/power/battery_uconsole.hpp/.cpp` | battery reports (host-testable) and the native power source |
+| `drivers/display/brightness_uconsole.hpp/.cpp` | monitor control descriptor, nits and levels (host-testable) and the HID device |
 
 Measure the current RX/RO/RW headroom before writing code (`./pectin-prepare
 build`). Keep large tables and pure logic in headers compiled into existing
@@ -827,13 +928,13 @@ panel variants if available.
 **M3 — macOS desktop on DSI.**
 Integrate the display backend: fixed 720×1280 mode, first the diagnostic copy
 path, then the direct V3D scanout path with DSI DMA flips, vsync notifications,
-V3D GPU cursor, brightness selectors. Measure frame pacing, CPU/GPU usage,
+V3D GPU cursor, brightness control. Measure frame pacing, CPU/GPU usage,
 cursor latency under load and DMA underflows in both paths. Verify WindowServer compositing, rotation 90°,
 blank/unblank, brightness slider, sleep/wake and reboot. Confirm HDMI/HVS still
 works on Pi 5/CM5 after the refactor.
 
 **M4 — Battery menu, shutdown and polish.**
-Verify AppleSmartBattery SMC keys and the menu bar percentage/charging state;
+Verify the menu bar percentage and charging state against `pmset -g batt`;
 confirm poweroff cuts AXP power after NVMe shutdown; check restart; measure
 frame pacing/CPU load and DMA underflow; test on battery only and with USB-C
 power.
@@ -853,8 +954,9 @@ notes and acknowledgments.
    underflows or stale frames with CPU/GPU writes.
 3. **macOS rotation support on IOMobileFramebuffer.** If display rotation is
    not offered for this IOMFB, implement the V3D rotation pass.
-4. **Internal vs external display properties.** `external`/`primary` and
-   brightness selectors (SPLC vs IODisplay) need verification on 26B131.
+4. **Brightness control binding.** The HID control needs no change to
+   `external` or `primary`. That WindowServer binds it is known from disassembly
+   only. The nits scale is nominal.
 5. **Kext size.** New code/tables may exceed the RX/RO windows; measure early
    and factor/compress tables if needed.
 6. **GPIO2/3 and Linux overlay I2C1.** Linux's uConsole overlay muxes GPIO2/3
@@ -862,10 +964,9 @@ notes and acknowledgments.
    verify the AXP IRQ works with GPIO2 configured as a plain GPIO input.
 6. **Boot logo latency.** Stage 1 cannot show the logo on DSI until the kext
    initializes the panel; acceptable for bring-up, revisit later if needed.
-7. **Battery SMC key semantics.** Exact key names/types/units used by
-   AppleSmartBatteryManager 161.0.0 must be verified; do not guess. The AXP
-   battery values themselves are verified (AXP223 variant, 6.7 Ah, charging,
-   4.119 V, fuel gauge present).
+7. **Battery reporting.** The power source is untested on hardware. Compare
+   voltage, current and percentage with Linux, and check plugging, unplugging
+   and a low battery.
 8. **Power-off ordering.** The storage-shutdown handshake must be bounded and
    safe if NVMe never answers; hardware PEK long-press remains the fallback.
    EEPROM `POWER_OFF_ON_HALT=1` exists; still verify whether AXP `0x32` bit 7
