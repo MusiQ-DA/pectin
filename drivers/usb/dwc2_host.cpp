@@ -82,6 +82,7 @@ IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(
 void kpi_IOService_PMinit(IOService *);
 void kpi_IOService_joinPMtree(IOService *parent, IOService *child);
 IOService *kpi_IOService_getPMRootDomain();
+uint64_t kpi_IOPMrootDomain_createPMAssertion(void *root, uint64_t type, uint32_t level, IOService *owner, const char *name);
 IOReturn kpi_IOService_registerPowerDriver(IOService *, IOService *, IOPMPowerState *, unsigned long);
 void kpi_IOService_makeUsable(IOService *);
 IOReturn kpi_IOService_changePowerStateTo(IOService *, unsigned long);
@@ -1422,7 +1423,19 @@ uint32_t bring_up() noexcept {
     return start_controller(provider) ? 0u : 10u;
 }
 
+/* The keyboard behind this controller and the power key on the AXP228 cannot end a sleep of the
+ * board, and RP1's USB controllers would let it begin. Keep the system running with the display off. */
+void stay_awake() noexcept {
+    constexpr uint64_t kCpuAssertion = 1u; /* kIOPMDriverAssertionCPUBit, IOPM.h */
+    constexpr uint32_t kLevelOn = 255u;    /* kIOPMDriverAssertionLevelOn */
+    auto *root = kpi_IOService_getPMRootDomain();
+    const uint64_t id = root ? kpi_IOPMrootDomain_createPMAssertion(root, kCpuAssertion, kLevelOn, nullptr,
+                                                                    "org.pectin.uconsole") : 0u;
+    uconsole::debug_event("sleep: held off", id != 0u, 0u);
+}
+
 void start(void *) noexcept {
+    stay_awake();
     const uint32_t failed = bring_up();
     trace("usb: started", failed, g->bounce_dma);
 }

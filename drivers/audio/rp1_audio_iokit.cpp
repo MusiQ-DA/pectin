@@ -1,6 +1,7 @@
 #include "rp1_audio_output.hpp"
 #include "rp1_audio.hpp"
-#include "io_audio.hpp"
+#include "ioaudio.hpp"
+#include "volume.hpp"
 #include "dma.hpp"
 #include "edges.hpp"
 #include "pcie.hpp"
@@ -19,9 +20,11 @@
 namespace pectin::rp1_audio {
 namespace {
 
-using namespace io_audio;
+using namespace ioaudio;
 
 constexpr uint32_t kBuiltInTransport = 0x626c746e; // 'bltn', IOAudioDefines.h
+// IOKit/IOReturn.h defines Offline as 0x2d7. The shared alias means NotAttached.
+constexpr IOReturn kPlaybackOffline = static_cast<IOReturn>(0xe00002d7u);
 constexpr char kOutputName[] = "Built-in Output";
 constexpr uint32_t kPwmFunction = 4u; // AUDIO_OUT on GPIO12 and GPIO13
 constexpr AudioFormat kFormat{2u, kLinearPcm, kSignedInt, 16u, 16u, 1u, 1u, 1u, 0u};
@@ -41,8 +44,6 @@ struct State {
     IOSimpleLock *spin; // reports
     bool playing, headphones;
 
-    CustomMetaClass device_class, engine_class;
-    uint64_t *device_vtable, *engine_vtable;
     AudioEngine *engine;
     AudioStream *stream;
     IOTimerEventSource *watchdog;
@@ -55,6 +56,9 @@ struct State {
     uint32_t reports, blocks, finished;
 };
 State *g;
+
+struct Engine { uint64_t unused; }; // There is one output, so its state is above.
+constinit Classes g_classes{};
 
 dma::Controller<MmioRegion> controller() noexcept { return {g->dmac}; }
 volatile dma::Item (&list())[kBlocks] {
@@ -215,17 +219,6 @@ bool connect_interrupt() noexcept {
 
 /* ---- IOAudioFamily ---- */
 
-const OSMetaClass *device_meta(AudioDevice *) noexcept { return g->device_class.as_meta(); }
-const OSMetaClass *engine_meta(AudioEngine *) noexcept { return g->engine_class.as_meta(); }
-
-void destroy_device(AudioDevice *device) noexcept {
-    kpi_IOAudioDevice_dtor(device);
-    kpi_IOFreeData(device, kDeviceSize);
-}
-void destroy_engine(AudioEngine *engine) noexcept {
-    kpi_IOAudioEngine_dtor(engine);
-    kpi_IOFreeData(engine, kEngineSize);
-}
 void stop_service(AudioEngine *engine, IOService *provider) noexcept {
     remove_timer(engine, g->watchdog);
     kpi_IOAudioEngine_stop(engine, provider);
@@ -240,7 +233,6 @@ uint32_t current_frame(AudioEngine *) noexcept {
     if (__atomic_load_n(&g->running, __ATOMIC_ACQUIRE) && current(frame)) g->frame = frame;
     return g->frame;
 }
-bool high_res_intervals(AudioEngine *) noexcept { return false; }
 
 IOReturn stop_engine(AudioEngine *) noexcept {
     __atomic_store_n(&g->running, 0u, __ATOMIC_RELEASE);
@@ -333,6 +325,19 @@ IOReturn mute_changed(OSObject *, AudioControl *, int32_t, int32_t muted) noexce
     return kIOReturnSuccess;
 }
 
+// Left and right, as numbered in IOAudioTypes.h.
+void set_speakers(AudioEngine *engine) noexcept {
+    auto *list = kpi_OSArray_withCapacity(2u);
+    if (!list) return;
+    for (uint32_t speaker = 1u; speaker <= 2u; ++speaker) {
+        auto *label = kpi_OSNumber_withNumber(speaker, 32u);
+        if (label) (void)kpi_OSArray_setObject(list, label);
+        release(label);
+    }
+    (void)kpi_IORegistryEntry_setPropObj(engine, "IOAudioEngineOutputChannelLayout", reinterpret_cast<OSObject *>(list));
+    release(list);
+}
+
 bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {
     if (!kpi_IOAudioEngine_initHardware(engine, provider)) return false;
     constexpr SampleRate rate{kRate, 0u};
@@ -346,10 +351,10 @@ bool engine_init_hardware(AudioEngine *engine, IOService *provider) noexcept {
     if (ok) {
         kpi_IOAudioStream_setSampleBuffer(stream, reinterpret_cast<void *>(g->memory.uncached_va), kRingBytes);
         kpi_IOAudioStream_addAvailableFormat(stream, &kFormat, &rate, &rate, nullptr, 0u);
-        set_speakers(engine, 2u);
+        set_speakers(engine);
         ok = kpi_IOAudioStream_setFormat(stream, &kFormat, false) == kIOReturnSuccess &&
              kpi_IOAudioEngine_addAudioStream(engine, stream) == kIOReturnSuccess &&
-             add_volume_controls(engine, volume_changed, mute_changed);
+             add_controls(engine, volume_changed, mute_changed);
     }
     release(stream);
     return ok;
@@ -361,33 +366,18 @@ bool device_init_hardware(AudioDevice *device, IOService *provider) noexcept {
     kpi_IOAudioDevice_setManufacturerName(device, "Raspberry Pi");
     kpi_IOAudioDevice_setDeviceModelName(device, "raspberrypi,rp1-audio-out");
     kpi_IOAudioDevice_setDeviceTransportType(device, kBuiltInTransport);
-    auto *engine = static_cast<AudioEngine *>(kpi_IOMallocData(kEngineSize));
-    if (!engine) return false;
-    mem_zero(engine, kEngineSize);
-    kpi_IOAudioEngine_ctor(engine, g->engine_class.as_meta());
-    install_vptr(engine, g->engine_vtable);
-    kpi_OSMetaClass_instanceConstructed(g->engine_class.as_meta());
-    g->engine = engine;
-    const bool ok = kpi_IOAudioEngine_init(engine, nullptr) &&
-                    kpi_IOAudioDevice_activateAudioEngine(device, engine) == kIOReturnSuccess;
-    release(engine);
-    return ok;
+    g->engine = add_engine(g_classes, device);
+    return g->engine != nullptr;
 }
 
-bool make_classes() noexcept {
-    if (!register_classes(g->device_class, "PectinRP1Audio", g->device_vtable,
-                          g->engine_class, "PectinRP1AudioEngine", g->engine_vtable)) return false;
-    auto *d = g->device_vtable, *e = g->engine_vtable;
-    set_vslot(d, kpi::kSlotDtorD0, destroy_device);
-    set_vslot(d, kpi::kSlotGetMetaClass, device_meta);
-    set_vslot(d, kpi::kSlotAudioDeviceInitHardware, device_init_hardware);
-    set_vslot(e, kpi::kSlotDtorD0, destroy_engine);
+bool make() noexcept {
+    if (!make_classes<g_classes, Engine>("PectinRP1Audio", "PectinRP1AudioEngine")) return false;
+    set_vslot(g_classes.device_vtable, kpi::kSlotAudioDeviceInitHardware, device_init_hardware);
+    auto *e = g_classes.engine_vtable;
     set_vslot(e, kpi::kSlotFree, free_engine);
     set_vslot(e, kpi::kSlotStop, stop_service);
-    set_vslot(e, kpi::kSlotGetMetaClass, engine_meta);
     set_vslot(e, kpi::kSlotAudioEngineInitHardware, engine_init_hardware);
     set_vslot(e, kpi::kSlotAudioCurrentFrame, current_frame);
-    set_vslot(e, kpi::kSlotAudioHiRes, high_res_intervals);
     set_vslot(e, kpi::kSlotAudioStartEngine, start_engine);
     set_vslot(e, kpi::kSlotAudioIncrementClients, increment_active_clients);
     set_vslot(e, kpi::kSlotAudioStopEngine, stop_engine);
@@ -395,28 +385,6 @@ bool make_classes() noexcept {
     set_vslot(e, kpi::kSlotAudioFormatExtended, format_changed_extended);
     set_vslot(e, kpi::kSlotAudioClip, clip);
     return true;
-}
-
-bool publish() noexcept {
-    auto *resources = kpi_IOService_getResourceService();
-    auto *device = resources ? static_cast<AudioDevice *>(kpi_IOMallocData(kDeviceSize)) : nullptr;
-    if (!device) return false;
-    mem_zero(device, kDeviceSize);
-    kpi_IOAudioDevice_ctor(device, g->device_class.as_meta());
-    install_vptr(device, g->device_vtable);
-    kpi_OSMetaClass_instanceConstructed(g->device_class.as_meta());
-    auto *service = reinterpret_cast<IOService *>(device);
-    if (kpi_IOAudioDevice_init(device, nullptr) && kpi_IOService_attach(service, resources)) {
-        kpi_IORegistryEntry_setName(service, "PectinRP1Audio", nullptr);
-        kpi_IORegistryEntry_setPropStr(service, "compatible", "raspberrypi,rp1-audio-out");
-        if (kpi_IOAudioDevice_start(device, resources)) {
-            kpi_IOService_registerService(service, 0u);
-            return true;
-        }
-        kpi_IOService_detach(service, resources);
-    }
-    release(device);
-    return false;
 }
 
 /* Returns the step that failed, or 0. */
@@ -441,8 +409,8 @@ uint32_t bring_up() noexcept {
     g->pins.mux(uconsole::kPwm1Pin, kPwmFunction, RP1NoPull);
     out::unmute(g->block);
     (void)read_jack();
-    if (!make_classes()) return 6u;
-    return publish() ? 0u : 7u;
+    if (!make()) return 6u;
+    return publish(g_classes, "PectinRP1Audio", "raspberrypi,rp1-audio-out") ? 0u : 7u;
 }
 
 void start(void *) noexcept {
