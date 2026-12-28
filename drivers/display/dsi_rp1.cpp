@@ -508,7 +508,6 @@ void shutdown() noexcept {
 
 void set_backlight(uint32_t level) noexcept {
     if (!g.initialized) return;
-    if (level != g.backlight_level) uconsole::debug_event("light", level, g.backlight_level);
     applyBacklight(level);
 }
 

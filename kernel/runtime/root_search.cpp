@@ -2,8 +2,10 @@
 #include "addon_slot.h"
 #include "aes_accel.hpp"
 #include "keystore_identity.hpp"
+#include "battery_uconsole.hpp"
 #include "bluetooth_cyw43455.hpp"
 #include "boot_device.hpp"
+#include "brightness_uconsole.hpp"
 #include "cam_rp1_csi.hpp"
 #include "display_bcm2712.hpp"
 #include "dwc2_host.hpp"
@@ -148,6 +150,8 @@ void finish_search(bool selected) {
     if (selected) {
         pwrbtn::start();
         smc::start();
+        battery::start();
+        brightness::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.

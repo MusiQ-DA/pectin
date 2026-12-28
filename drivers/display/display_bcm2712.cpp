@@ -29,7 +29,7 @@
 #include "v3d71_hw.hpp"
 #include "dsi_rp1.hpp"
 #include "panel_cwu50.hpp"
-#include "backlight_ocp8178.hpp"
+#include "brightness_uconsole.hpp"
 #include "uconsole.hpp"
 #include "writeback.hpp"
 
@@ -1761,7 +1761,7 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
             kpi_IOLockUnlock(d.fb_lock);
         }
         uconsole::debug_event("blank", blank ? 1u : 0u, 0u);
-        uconsole_display::set_backlight(blank ? 0u : uconsole::kBacklightDefaultLevel);
+        brightness::set_blanked(blank);
         return true;
     }
     bool hvs_blanked = false;
@@ -2186,27 +2186,12 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             ret = kIOReturnSuccess;
             break;
         }
-        case 67u: {  /* SPLCGetBrightness -> 1.0 (16.16) or uConsole level */
+        case 67u: {  /* SPLCGetBrightness -> 1.0 (16.16) */
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
-                args->scalarOutput[0] = uconsole::present()
-                    ? (static_cast<uint64_t>(uconsole_display::backlight_level()) * 0x10000ULL) /
-                          uconsole::kBacklightMaxLevel
-                    : 0x10000ULL;
+                args->scalarOutput[0] = 0x10000ULL;
                 args->scalarOutputCount = 1u;
-                ret = kIOReturnSuccess;
-            }
-            break;
-        }
-        case 66u: {  /* SPLCSetBrightness */
-            if (uconsole::present() && args->scalarInput && args->scalarInputCount >= 1u) {
-                const uint32_t fixed = static_cast<uint32_t>(
-                    args->scalarInput[0] > 0xffffffffULL ? 0xffffffffu : args->scalarInput[0]);
-                uconsole::debug_event("bright", fixed, backlight::levelFromFixed(fixed));
-                uconsole_display::set_backlight(backlight::levelFromFixed(fixed));
-                ret = kIOReturnSuccess;
-            } else {
                 ret = kIOReturnSuccess;
             }
             break;
@@ -2341,6 +2326,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
         case 43u:  /* SetRenderingAngle */
         case 44u:  /* SetOverscanSafeRegion */
         case 50u:  /* SetBrightnessCorrection */
+        case 66u:  /* SPLCSetBrightness */
         case 73u:  /* SetTagMask */
         case 87u:  /* AnnounceNextSwapPTS */
         case 88u:  /* MapDisplayType (macOS 27 WindowServer hook) */

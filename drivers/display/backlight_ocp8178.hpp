@@ -30,13 +30,6 @@ inline constexpr uint32_t kLowBitLowUs = 50u;
 inline constexpr uint32_t kHighBitHighUs = 50u;
 inline constexpr uint32_t kHighBitLowUs = 10u;
 
-/* Map a 0..1 fixed-point 16.16 brightness to 0..9, rounding to nearest. */
-inline constexpr uint32_t levelFromFixed(uint32_t fixed_16_16) noexcept {
-    if (fixed_16_16 >= 0x10000u) return kMaxLevel;
-    const uint32_t level = (fixed_16_16 * kMaxLevel + 0x8000u) / 0x10000u;
-    return level > kMaxLevel ? kMaxLevel : level;
-}
-
 template <class Bus, class DelayUs>
 inline void enterOneWire(Bus &bus, DelayUs &delay) noexcept {
     bus.set(false);
