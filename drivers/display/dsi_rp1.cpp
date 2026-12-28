@@ -260,8 +260,8 @@ bool panelInit() noexcept {
         logHex("gpio: pad9", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
     }
 
-    /* Match Linux: panel commands are sent in HS mode (no MIPI_DSI_MODE_LPM). */
-    setLpCommands(false);
+    /* Test LP command mode with the full init sequence and BIST. */
+    setLpCommands(true);
     (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
     if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
     delayMs(panel_cwu50::kSlpOutWaitMs);
@@ -277,7 +277,7 @@ bool panelInit() noexcept {
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
         uconsole::debug_log("dsi: panel id read failed");
     }
-    uconsole::debug_log("dsi: panel hs init");
+    uconsole::debug_log("dsi: panel lp init");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
