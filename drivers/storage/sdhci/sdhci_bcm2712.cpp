@@ -2110,14 +2110,13 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *data
 
 bool debug_write(const void *data, uint32_t bytes) noexcept {
     if (!data || !bytes || (bytes % kBlockSize) || bytes > 4096u || !g_ctl.lock) return false;
-    RawDiskRef ref{};
-    {
-        platform::ScopedIoLock guard(g_ctl.lock);
-        const auto generation = __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE);
-        if (!live_card(generation) || g_ctl.block_count < 64u) return false;
-        ref = {0, generation, kBlockSize, g_ctl.block_count, 0, 0};
-    }
-    return raw_io(ref, ref.total_blocks - 64u, bytes / kBlockSize, nullptr, data);
+    const uint32_t n = bytes / kBlockSize;
+    platform::ScopedIoLock guard(g_ctl.lock);
+    if (!g_ctl.hw_ready || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
+        g_ctl.block_count < 64u || n > g_ctl.capacity.blocks()) return false;
+    if (g_ctl.cd_enabled && card_physically_absent_fast()) return false;
+    mem_copy(g_ctl.bounce, data, bytes);
+    return transfer(g_ctl.block_count - 64u, n, false, g_ctl.bounce);
 }
 
 bool raw_sync_cache(const RawDiskRef &ref) noexcept {

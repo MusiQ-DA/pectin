@@ -108,7 +108,7 @@ void discover_board() {
     (void)uconsole::init();
     sdhci::register_service();
     uconsole::debug_flush();
-    uconsole::signal_stage(3u);
+    uconsole::signal_stage(sdhci::is_online() ? 1u : 4u);
     nvme::register_nvme();
     start_addon();
 }
