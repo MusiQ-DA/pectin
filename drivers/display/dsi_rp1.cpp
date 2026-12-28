@@ -522,14 +522,17 @@ void debug_blink(uint32_t count) noexcept {
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     if (!g.ready) return false;
     static bool logged = false;
-    if (!logged) { logged = true; uconsole::debug_log("dsi: present called"); }
-    g.fb_phys = fb_phys;
-    g.stride = stride_bytes;
-    const uint64_t addr = platform::phys_to_rp1_dma(fb_phys);
-    g.dma.wr32(dsi::kDmaStride, stride_bytes);
-    g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
-    g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
-    platform::dsb_sy();
+    if (!logged) {
+        logged = true;
+        uconsole::debug_log("dsi: present called (ignored)");
+        logHex("dsi: present lo", static_cast<uint32_t>(fb_phys));
+        logHex("dsi: present hi", static_cast<uint32_t>(fb_phys >> 32));
+        logHex("dsi: present str", stride_bytes);
+    }
+    /* Bring-up test: keep scanning the white diagnostic framebuffer instead of
+     * switching to the compositor buffer. */
+    (void)fb_phys;
+    (void)stride_bytes;
     return true;
 }
 
