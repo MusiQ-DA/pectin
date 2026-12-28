@@ -420,6 +420,30 @@ void set_backlight(uint32_t level) noexcept {
 
 uint32_t backlight_level() noexcept { return g.backlight_level; }
 
+bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
+    if (!g.ready) return false;
+    g.fb_phys = fb_phys;
+    g.stride = stride_bytes;
+    const uint64_t addr = platform::phys_to_rp1_dma(fb_phys);
+    g.dma.wr32(dsi::kDmaStride, stride_bytes);
+    g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
+    g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
+    platform::dsb_sy();
+    return true;
+}
+
+void wait_frame() noexcept {
+    if (!g.ready) return;
+    for (uint32_t i = 0u; i < 25u; ++i) {
+        if (g.dma.rd32(dsi::kDmaIrqFlags) & dsi::kDmaIrqFrameStart) {
+            g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqFrameStart);
+            return;
+        }
+        kpi_IOSleep(1u);
+    }
+    g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqFrameStart);
+}
+
 bool bringup() noexcept {
     const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
     const uint32_t frame_bytes = stride * panel_cwu50::kHeight;

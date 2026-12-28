@@ -3268,6 +3268,13 @@ uint32_t hvs_frame_count(DisplayState &d) noexcept {
  * the armed head and scans the armed buffer, or two frame-counter steps have passed since it was
  * armed (at least one frame start, where LPTRS is latched, lies in between). */
 bool scanout_latched_locked(DisplayState &d) noexcept {
+    if (uconsole::present()) {
+        if (!d.scan_pending) return true;
+        uconsole_display::wait_frame();
+        d.scan_stats.settle(true);
+        d.scan_pending = false;
+        return true;
+    }
     if (!d.scan_pending) return true;
     auto retire = [&d](bool confirmed) noexcept {
         d.scan_stats.settle(confirmed);
@@ -3300,6 +3307,17 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
 
 void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexcept {
     if (d.blocked()) return;
+    if (uconsole::present()) {
+        const uint64_t pa = scan_phys(d, idx);
+        d.scan_layout = layout;
+        (void)uconsole_display::present(pa, d.fb.stride);
+        d.scan_front = idx;
+        d.scan_address = pa;
+        d.scan_stats.settle();
+        d.scan_arm_frcnt = (d.scan_arm_frcnt + 1u) & 0x3fu;
+        d.scan_pending = true;
+        return;
+    }
     d.scan_layout = layout;
     const uint64_t pa = scan_phys(d, idx);
     d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu); /* PTR0 upper addr */
@@ -3322,6 +3340,28 @@ static bool scanout_capacity(const DisplayState &d) noexcept {
 bool scanout_setup(DisplayState &d) noexcept {
     if (d.blocked()) return false;
     if (d.scan_broken) return false;
+    if (uconsole::present()) {
+        if (d.scan1.valid()) return scanout_capacity(d);
+        const size_t bytes = static_cast<size_t>(d.fb.stride) * d.fb.height;
+        ScanoutStorage r{};
+        if (!bytes || bytes > d.fb.size || !r.alloc(bytes, 65536u)) {
+            d.scan_broken = true;
+            klog("[pectin:uconsole] second scanout buffer allocation failed (%lu bytes)\n",
+                 static_cast<unsigned long>(bytes));
+            return false;
+        }
+        cpu_cache_clean_inv(d.fb_pixels, bytes);
+        mem_copy(reinterpret_cast<void *>(r.pixels), d.fb_pixels, bytes);
+        platform::dsb_sy();
+        d.scan1 = r;
+        d.scan_front = 0u;
+        d.scan_pending = false;
+        d.scan_stats.settle();
+        klog("[pectin:uconsole] double-buffer scanout ready: fb0 pa=0x%llx fb1 pa=0x%llx %ux%u stride=%u\n",
+             static_cast<unsigned long long>(d.fb.phys_addr), static_cast<unsigned long long>(d.scan1.phys),
+             d.fb.width, d.fb.height, d.fb.stride);
+        return true;
+    }
     if (d.scan1.valid()) return scanout_capacity(d);
     if (!d.hvs_cursor_ready && d.fb.phys_addr != 0ULL) hvs_cursor_init(d);
     if (!d.hvs_cursor_ready || !d.cursor_memory.valid() || d.fb_double_buffered || !d.fb_lock || !d.fb_pixels ||
@@ -3900,7 +3940,8 @@ namespace {
 } // namespace
 
 IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
-    if (!task || !owner || !dual_displays_published() || !v3d::is_online()) return kIOReturnUnsupported;
+    if (!task || !owner || !v3d::is_online()) return kIOReturnUnsupported;
+    if (!uconsole::present() && !dual_displays_published()) return kIOReturnUnsupported;
     kpi_IOLockLock(g_dual_lock);
     const uintptr_t current = __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE);
     if (current != 0u && current != owner) {
@@ -3914,8 +3955,12 @@ IOReturn enable_dual_presentation(task_t task, uintptr_t owner) noexcept {
     const uintptr_t holder = g_primary.scan_owner;
     kpi_IOLockUnlock(g_primary.fb_lock);
     if (holder != owner) scanout_release_for_display(g_primary, holder);
-    klog("[pectin:dual-hdmi] native swap routing active: HDMI%u display-id=%u, HDMI%u display-id=%u\n",
-         g_primary.port, g_primary.mfb_display_id, g_secondary.port, g_secondary.mfb_display_id);
+    if (uconsole::present()) {
+        klog("[pectin:uconsole] direct V3D scanout active: display-id=%u\n", g_primary.mfb_display_id);
+    } else {
+        klog("[pectin:dual-hdmi] native swap routing active: HDMI%u display-id=%u, HDMI%u display-id=%u\n",
+             g_primary.port, g_primary.mfb_display_id, g_secondary.port, g_secondary.mfb_display_id);
+    }
     kpi_IOLockUnlock(g_dual_lock);
     return kIOReturnSuccess;
 }

@@ -424,8 +424,8 @@ inline constexpr DmaConfig dmaConfig(const PanelTiming &t, uint32_t stride_bytes
                 (448u << kDmaControlHighWaterShift) |
                 kDmaControlHbpEn | kDmaControlHfpEn | kDmaControlVbpEn |
                 kDmaControlVfpEn | kDmaControlHsyncEn | kDmaControlVsyncEn;
-    d.irq_en = kDmaIrqDmaReady | kDmaIrqUnderflow | kDmaIrqAfifoEmpty |
-               (4095u << 16);
+    d.irq_en = kDmaIrqDmaReady | kDmaIrqUnderflow | kDmaIrqFrameStart |
+               kDmaIrqAfifoEmpty | (4095u << 16);
     return d;
 }
 
