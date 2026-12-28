@@ -703,8 +703,41 @@ Limits and tradeoffs:
 - Interrupt endpoints are polled at most every 4 ms although the keyboard asks
   for 1 ms. It has three such endpoints, and the start-of-frame interrupts that
   split transactions need would otherwise run at about 8,000 a second.
-- Isochronous endpoints, and so USB audio on this hub, are not supported yet.
+- Isochronous endpoints work only for full-speed devices behind the hub, which
+  is what the audio codec is. High-speed ones are refused.
 - The root port never suspends.
+
+### USB audio
+
+The hub also carries a full-speed USB audio codec (`08bb:2902`), which Apple's
+AppleUSBAudio drives. This has not been tried on hardware yet.
+
+- **Schedule.** Each isochronous pipe keeps one of the eight host channels. In
+  every 1 ms frame, IN packets start in microframe 0 and OUT packets in
+  microframe 2, after the start-splits of the keyboard and trackball. More than
+  188 bytes, such as 48 kHz 16-bit stereo with 192, take one more microframe per
+  188 bytes. The interrupt handler launches each part. A part that is late loses
+  its frame, which is reported as missed and never retried.
+- **Buffers.** AppleUSBAudio queues output long before it has the samples and
+  writes them as little as 1.5 ms ahead. The driver therefore copies each frame
+  up to four frames ahead, and again in each of the two frames before it plays. If the
+  worker thread is late, older data plays instead of a gap.
+- **Time.** AppleUSBAudio derives its sample clock from bus frame numbers and
+  completion times. The driver extends the 14-bit hardware counter to 64 bits
+  with the system clock and reads it for every query. Apple's base class would
+  extrapolate from one reading taken before the port reset.
+- **Cost.** While frames are queued, the start-of-frame interrupt runs 8,000
+  times a second, plus one interrupt per transaction and one worker wakeup per
+  frame. DWC2's descriptor DMA could avoid that, but not for split transactions.
+  Without a stream or a waiting split, the interrupt is off.
+
+GPIO11, the speaker amplifier enable, is driven high when an audio output pipe
+opens, because that is its level under the vendor's Linux. It then stays high.
+Headphone detection (GPIO10) is not used: nothing verified shows that Linux mutes
+the speaker on insertion. It is also open whether the speaker is wired to this
+codec at all. The vendor's Linux configuration also routes RP1's audio output
+to GPIO12/13. If macOS plays without errors but the speaker is silent,
+look there first.
 
 The likely gaps are the uConsole-specific keys: brightness keys (which need to reach the DSI
 backlight), power/sleep keys (which should use the same macOS power-key policy
@@ -761,9 +794,9 @@ Proposed boot order (only when the AXP probe succeeds):
    - `smc::start()` publishes AppleSMC including battery keys when AXP battery
      telemetry is available.
 
-Audio (RP1 I²S on GPIO12/13, AW8110 on GPIO11, HP_DET GPIO10) is a separate
-follow-up in `drivers/audio`; reserve GPIO10/11 now, and enable `ALDO1` in the
-AXP driver so audio bring-up only needs the RP1 I²S/amplifier path.
+The USB codec needs no step of its own (see [USB audio](#usb-audio)). Audio from
+RP1 on GPIO12/13 would be a separate follow-up in `drivers/audio`. GPIO10/11 are
+reserved and `ALDO1` is enabled for either.
 
 ## Code layout and size budget
 

@@ -98,6 +98,9 @@ bool refresh_battery() noexcept;
 /* Acknowledge and decode the AXP228 PEK edge latches. */
 bool read_pek(bool &press, bool &release) noexcept;
 
+/* Drive the speaker amplifier enable high, the level it has under the vendor's Linux. */
+void enable_speaker() noexcept;
+
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;
 

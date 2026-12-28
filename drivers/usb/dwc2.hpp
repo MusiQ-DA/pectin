@@ -11,6 +11,10 @@
  * Register layout checked against raspberrypi/linux drivers/usb/dwc2/{hw.h,
  * params.c,core.c}. Split rules follow USB 2.0, section 11.18.
  *
+ * Isochronous endpoints of full-speed devices use streams instead: each owns one
+ * host channel and a ring of frame slots. The caller arms a slot for a frame, and
+ * the interrupt handler sends it in that frame and leaves the result in the slot.
+ *
  * Pure freestanding header: no kernel dependencies, host-testable. */
 
 #include <stdint.h>
@@ -92,10 +96,20 @@ inline constexpr uint32_t kSplitEnable = 1u << 31;
 
 inline constexpr unsigned kMaxChannels = 16u;
 
+/* Isochronous splits. A start-split carries what the full-speed bus moves in one
+ * microframe. Parts of an IN packet land apart, because HCDMA is DWORD aligned. */
+inline constexpr unsigned kStreams = 3u;
+inline constexpr uint32_t kSplitBytes = 188u;
+inline constexpr uint32_t kPartStride = 192u;
+inline constexpr uint32_t kParts = 6u;           /* 1,023 bytes */
+inline constexpr uint32_t kFrameSlots = 8u;
+inline constexpr uint32_t kFrameStride = 2048u;  /* a stream owns kFrameSlots of these */
+static_assert(kParts * kPartStride <= kFrameStride);
+
 enum class Speed : uint8_t { Full = 0, Low = 1, High = 2 };
 enum class Type : uint8_t { Control = 0, Isochronous = 1, Bulk = 2, Interrupt = 3 };
 enum class Pid : uint8_t { Data0 = 0, Data1 = 2, Setup = 3 };
-enum class Status : uint8_t { Busy, Done, Nak, Stall, Error, Babble, BusError, Aborted };
+enum class Status : uint8_t { Busy, Done, Nak, Stall, Error, Babble, BusError, Aborted, Missed };
 
 struct Target {
     uint8_t address = 0u;
@@ -120,6 +134,48 @@ struct Result {
     uint32_t actual = 0u;
     Pid next = Pid::Data0;
 };
+
+/* What became of one frame of a stream. */
+struct FrameResult {
+    Status status = Status::Aborted;
+    uint8_t parts = 0u;            /* IN: pieces, kPartStride apart */
+    uint16_t part[kParts] = {};
+    uint16_t actual = 0u;
+    uint16_t microframe = 0u;      /* 14 bits, when the frame was over */
+    uint32_t why = 0u;             /* HCINT, for diagnostics */
+};
+
+enum class SlotState : uint8_t { Free, Armed, Running, Done };
+
+/* HFNUM counts 14 bits of microframes, about two seconds. Time tells which wrap
+ * it is in, so nothing needs to run in between. The result never goes back,
+ * although a port reset restarts the hardware counter. */
+class FrameClock {
+public:
+    static constexpr uint64_t kWrap = 0x4000u;
+    uint64_t extend(uint32_t counter, uint64_t now_us) noexcept {
+        const uint64_t expected = last_ + (now_us - last_us_) / 125u;
+        uint64_t value = (expected & ~(kWrap - 1u)) | (counter & (kWrap - 1u));
+        if (value > expected + kWrap / 2u && value >= kWrap) value -= kWrap;
+        else if (value + kWrap / 2u < expected) value += kWrap;
+        if (value < last_) value += kWrap;
+        last_ = value;
+        last_us_ = now_us;
+        return value;
+    }
+private:
+    uint64_t last_ = 0u, last_us_ = 0u;
+};
+
+constexpr uint32_t splitCount(uint32_t bytes) noexcept {
+    return bytes ? (bytes + kSplitBytes - 1u) / kSplitBytes : 1u;
+}
+
+/* HCSPLT XactPos: which part of an isochronous OUT packet this is. */
+constexpr uint32_t splitPosition(uint32_t part, uint32_t parts) noexcept {
+    const uint32_t position = parts == 1u ? 3u : part == 0u ? 2u : part + 1u == parts ? 1u : 0u;
+    return position << 14;
+}
 
 constexpr uint32_t characteristics(const Target &t, bool in) noexcept {
     return (t.max_packet & 0x7ffu) | ((t.endpoint & 15u) << 11) | (in ? 1u << 15 : 0u) |
@@ -173,6 +229,7 @@ public:
             bus_->wr32(hcint(i), 0xffffffffu);
             ch_[i] = {};
         }
+        for (auto &s : streams_) s = {};
         bus_->wr32(kGahbcfg, kAhbDma | kAhbWaitAxiWrites);
         bus_->wr32(kGintsts, 0xffffffffu);
         writePort(kPortPower, 0u);
@@ -249,12 +306,121 @@ public:
             return;
         }
         c.aborting = true;
-        bus_->wr32(hcchar(ch), bus_->rd32(hcchar(ch)) | kCharDisable | kCharEnable);
+        disable(ch);
     }
 
     /* Give up on a channel that does not halt, as after a disconnect. */
     void drop(unsigned ch) noexcept {
         if (ch < channels_ && ch_[ch].phase != Phase::Idle) finish(ch, Status::Aborted);
+    }
+
+    /* ---- Isochronous streams ---- */
+
+    /* Take an idle channel for a full-speed endpoint behind a high-speed hub.
+     * `dma` is the start of kFrameSlots buffers of kFrameStride bytes. */
+    bool openStream(unsigned index, unsigned ch, const Target &t, bool in, uint32_t dma) noexcept {
+        if (index >= kStreams || streams_[index].open || !idle(ch) || (dma & 3u) ||
+            t.type != Type::Isochronous || t.speed != Speed::Full || !t.hub ||
+            !validPacket(t.max_packet)) return false;
+        auto &s = streams_[index];
+        s = {};
+        s.open = true;
+        s.channel = static_cast<uint8_t>(ch);
+        s.target = t;
+        s.in = in;
+        s.dma = dma;
+        ch_[ch] = {};
+        ch_[ch].phase = Phase::Stream;
+        return true;
+    }
+
+    /* The stream must be quiet. */
+    void closeStream(unsigned index) noexcept {
+        auto &s = streams_[index];
+        if (!s.open) return;
+        dropStream(index);
+        ch_[s.channel].phase = Phase::Idle;
+        s = {};
+    }
+
+    bool resizeStream(unsigned index, uint16_t max_packet) noexcept {
+        if (!validPacket(max_packet) || !quiet(index) || streams_[index].used) return false;
+        streams_[index].target.max_packet = max_packet;
+        return true;
+    }
+
+    /* Queue a packet for one frame (milliseconds, any wrap). OUT data is at
+     * frameOffset(frame) already, but may still be replaced until it is sent. */
+    bool arm(unsigned index, uint32_t frame, uint32_t length) noexcept {
+        auto &s = streams_[index];
+        auto &slot = s.slots[frame % kFrameSlots];
+        if (!s.open || s.stopping || slot.state != SlotState::Free ||
+            length > s.target.max_packet) return false;
+        slot = {};
+        slot.frame = frame;
+        slot.length = static_cast<uint16_t>(length);
+        slot.state = SlotState::Armed;
+        ++s.used;
+        watchFrames();
+        return true;
+    }
+    static constexpr uint32_t frameOffset(uint32_t frame) noexcept {
+        return frame % kFrameSlots * kFrameStride;
+    }
+    SlotState slotState(unsigned index, uint32_t frame) const noexcept {
+        const auto &slot = streams_[index].slots[frame % kFrameSlots];
+        return slot.frame == frame ? slot.state : SlotState::Free;
+    }
+
+    /* Collect a finished frame and free its slot. */
+    bool take(unsigned index, uint32_t frame, FrameResult &out) noexcept {
+        auto &s = streams_[index];
+        auto &slot = s.slots[frame % kFrameSlots];
+        if (slot.state != SlotState::Done || slot.frame != frame) return false;
+        out = slot.result;
+        release(s, slot);
+        return true;
+    }
+
+    /* The frame has passed. If nothing was sent for it, count it as missed. */
+    void expire(unsigned index, uint32_t frame) noexcept {
+        auto &slot = streams_[index].slots[frame % kFrameSlots];
+        if (slot.state != SlotState::Armed || slot.frame != frame) return;
+        miss(slot, static_cast<uint16_t>(this->frame()));
+    }
+
+    /* Forget all frames. The stream is quiet once a running transaction halts. */
+    void stopStream(unsigned index) noexcept {
+        auto &s = streams_[index];
+        if (!s.open) return;
+        for (auto &slot : s.slots)
+            if (slot.state != SlotState::Free) release(s, slot);
+        s.slot = nullptr;
+        if (s.phase != StreamPhase::Running) {
+            s.phase = StreamPhase::Idle;
+            return;
+        }
+        s.stopping = true;
+        disable(s.channel);
+    }
+    bool quiet(unsigned index) const noexcept { return streams_[index].phase == StreamPhase::Idle; }
+
+    /* Give up on a channel that does not halt. */
+    void dropStream(unsigned index) noexcept {
+        auto &s = streams_[index];
+        bus_->wr32(hcintmsk(s.channel), 0u);
+        for (auto &slot : s.slots)
+            if (slot.state != SlotState::Free) release(s, slot);
+        s.slot = nullptr;
+        s.stopping = false;
+        s.phase = StreamPhase::Idle;
+    }
+
+    /* Once a frame, late enough for its transactions to be over. */
+    bool takeTick() noexcept {
+        const bool tick = tick_;
+        tick_ = false;
+        return tick;
     }
 
     /* The interrupt handler. Returns the channels that finished. */
@@ -270,8 +436,11 @@ public:
         }
         if (pending & kIntChannels) {
             const uint32_t halted = bus_->rd32(kHaint);
-            for (unsigned i = 0u; i < channels_; ++i)
-                if ((halted & (1u << i)) && halt(i)) finished |= 1u << i;
+            for (unsigned i = 0u; i < channels_; ++i) {
+                if (!(halted & (1u << i))) continue;
+                if (ch_[i].phase == Phase::Stream) haltStream(i);
+                else if (halt(i)) finished |= 1u << i;
+            }
         }
         if (pending & kIntSof) {
             bus_->wr32(kGintsts, kIntSof);
@@ -290,7 +459,7 @@ private:
     static constexpr uint32_t kRxWords = 774u, kNonPeriodicWords = 256u, kPeriodicWords = 512u;
     static constexpr unsigned kErrorLimit = 3u;
 
-    enum class Phase : uint8_t { Idle, Running, WaitStart, WaitRetry, WaitComplete };
+    enum class Phase : uint8_t { Idle, Running, WaitStart, WaitRetry, WaitComplete, Stream };
 
     struct Channel {
         Transfer transfer{};
@@ -306,6 +475,36 @@ private:
         uint32_t packets = 0u;   /* programmed for the running transaction */
         uint32_t bytes = 0u;
     };
+
+    enum class StreamPhase : uint8_t { Idle, Running, WaitComplete };
+
+    struct FrameSlot {
+        uint32_t frame = 0u;
+        uint16_t length = 0u;
+        SlotState state = SlotState::Free;
+        FrameResult result{};
+    };
+
+    struct Stream {
+        bool open = false, in = false;
+        bool completing = false;  /* the running transaction is a complete-split */
+        bool stopping = false;
+        uint8_t channel = 0u;
+        uint8_t used = 0u;        /* slots that are not free */
+        uint8_t completes = 0u;   /* complete-splits so far */
+        StreamPhase phase = StreamPhase::Idle;
+        uint16_t at = 0u;         /* microframe of the running or next transaction */
+        Target target{};
+        uint32_t dma = 0u;
+        FrameSlot *slot = nullptr; /* the frame on the bus */
+        FrameSlot slots[kFrameSlots]{};
+    };
+
+    static constexpr uint32_t kFrameMask = 0x3fffu;
+    /* The transactions of a frame are over by this microframe. */
+    static constexpr uint32_t kTickMicroframe = 6u;
+
+    static constexpr bool validPacket(uint32_t bytes) noexcept { return bytes && bytes <= 1023u; }
 
     static constexpr uint32_t packetCount(uint32_t length, uint32_t mps) noexcept {
         return length ? (length + mps - 1u) / mps : 1u;
@@ -336,8 +535,16 @@ private:
         bus_->wr32(kHprt, (bus_->rd32(kHprt) & ~(kPortWriteOneClear | clear)) | set);
     }
 
+    void disable(unsigned ch) noexcept {
+        bus_->wr32(hcchar(ch), bus_->rd32(hcchar(ch)) | kCharDisable | kCharEnable);
+    }
+
     void wait(unsigned ch, Phase phase) noexcept {
         ch_[ch].phase = phase;
+        watchFrames();
+    }
+
+    void watchFrames() noexcept {
         const uint32_t mask = bus_->rd32(kGintmsk);
         if (!(mask & kIntSof)) {
             bus_->wr32(kGintsts, kIntSof);
@@ -488,10 +695,168 @@ private:
         return false;
     }
 
-    /* Start-of-frame work. Runs only while a channel waits for a microframe. */
+    static void release(Stream &s, FrameSlot &slot) noexcept {
+        slot.state = SlotState::Free;
+        --s.used;
+    }
+
+    static void miss(FrameSlot &slot, uint16_t microframe) noexcept {
+        slot.result = {};
+        slot.result.status = Status::Missed;
+        slot.result.microframe = microframe;
+        slot.state = SlotState::Done;
+    }
+
+    /* Program one split transaction of the current slot for microframe `at`. */
+    void launchStream(Stream &s, bool complete, uint32_t at) noexcept {
+        const unsigned ch = s.channel;
+        const auto &slot = *s.slot;
+        const uint32_t part = slot.result.parts;
+        uint32_t size = s.target.max_packet, position = 3u << 14, stride = kPartStride;
+        if (!s.in) {
+            const uint32_t left = slot.length - part * kSplitBytes;
+            size = left < kSplitBytes ? left : kSplitBytes;
+            position = splitPosition(part, splitCount(slot.length));
+            stride = kSplitBytes;
+        }
+        s.completing = complete;
+        s.completes = static_cast<uint8_t>(complete ? s.completes + 1u : 0u);
+        s.at = static_cast<uint16_t>(at & kFrameMask);
+        s.phase = StreamPhase::Running;
+
+        const uint32_t split = (splitControl(s.target) & ~(3u << 14)) | position;
+        bus_->wr32(hcint(ch), 0xffffffffu);
+        bus_->wr32(hcintmsk(ch), kChHalted);
+        bus_->wr32(hcsplt(ch), split | (complete ? kSplitComplete : 0u));
+        bus_->wr32(hctsiz(ch), size | (1u << 19) | (static_cast<uint32_t>(Pid::Data0) << 29));
+        bus_->wr32(hcdma(ch), s.dma + frameOffset(slot.frame) + part * stride);
+        bus_->wr32(hcchar(ch), characteristics(s.target, s.in) | kCharEnable |
+                                   ((at & 1u) ? kCharOddFrame : 0u));
+    }
+
+    void endFrame(Stream &s, Status status, uint32_t why, uint32_t now) noexcept {
+        bus_->wr32(hcintmsk(s.channel), 0u);
+        s.phase = StreamPhase::Idle;
+        auto &slot = *s.slot;
+        s.slot = nullptr;
+        slot.result.status = status;
+        slot.result.why = why;
+        slot.result.microframe = static_cast<uint16_t>(now);
+        slot.state = SlotState::Done;
+    }
+
+    /* A stream's transaction is over. The next part has to go out in the very next
+     * microframe, so it is launched here rather than at the next start of frame. */
+    void haltStream(unsigned ch) noexcept {
+        const uint32_t why = bus_->rd32(hcint(ch));
+        bus_->wr32(hcint(ch), why);
+        Stream *owner = nullptr;
+        for (auto &s : streams_)
+            if (s.open && s.channel == ch) owner = &s;
+        if (!owner || owner->phase != StreamPhase::Running || !(why & kChHalted)) return;
+        auto &s = *owner;
+        if (s.stopping || !s.slot) {
+            bus_->wr32(hcintmsk(ch), 0u);
+            s.stopping = false;
+            s.phase = StreamPhase::Idle;
+            return;
+        }
+        const uint32_t size = bus_->rd32(hctsiz(ch));
+        const uint32_t now = frame();
+        const bool moved = why & (kChAck | kChTransferDone);
+        auto &result = s.slot->result;
+        if (why & kChAhbError) return endFrame(s, Status::BusError, why, now);
+        if (why & kChBabble) return endFrame(s, Status::Babble, why, now);
+        if (why & (kChXactError | kChToggleError | kChStall)) return endFrame(s, Status::Error, why, now);
+        if (why & kChFrameOverrun) return endFrame(s, Status::Missed, why, now);
+
+        if (!s.in) {
+            if (!moved) return endFrame(s, Status::Missed, why, now);
+            if (++result.parts == splitCount(s.slot->length)) {
+                result.actual = s.slot->length;
+                return endFrame(s, Status::Done, why, now);
+            }
+            /* The hub drops a packet with a gap in it. */
+            if (now != s.at) return endFrame(s, Status::Missed, why, now);
+            return launchStream(s, false, now + 1u);
+        }
+        if (!s.completing) {
+            if (!moved) return endFrame(s, Status::Missed, why, now);
+            s.at = static_cast<uint16_t>((s.at + 2u) & kFrameMask);
+            s.phase = StreamPhase::WaitComplete;
+            return;
+        }
+        if (moved) {
+            const uint32_t left = size & 0x7ffffu;
+            uint32_t bytes = left < s.target.max_packet ? s.target.max_packet - left : 0u;
+            if (bytes > kPartStride) return endFrame(s, Status::Babble, why, now);
+            result.part[result.parts++] = static_cast<uint16_t>(bytes);
+            result.actual = static_cast<uint16_t>(result.actual + bytes);
+            /* DATA0 ends the packet. MDATA says the hub has more of it. */
+            if ((size >> 29) == static_cast<uint32_t>(Pid::Data0) || result.actual >= s.target.max_packet)
+                return endFrame(s, Status::Done, why, now);
+        } else if (!(why & kChNyet)) {
+            return endFrame(s, why & kChNak ? Status::Error : Status::Missed, why, now);
+        }
+        if (result.parts == kParts || s.completes >= splitCount(s.target.max_packet) + 2u ||
+            (now & 7u) == 7u || ((now ^ s.at) & ~7u))
+            return endFrame(s, Status::Error, why, now);
+        launchStream(s, true, now + 1u);
+    }
+
+    /* Start-of-frame work of one stream; `next` is the microframe to fill. */
+    void streamMicroframe(Stream &s, uint32_t next) noexcept {
+        const uint32_t frame = next >> 3, microframe = next & 7u;
+        if (s.phase == StreamPhase::WaitComplete) {
+            const uint32_t late = (next - s.at) & kFrameMask;
+            if (late >= kFrameMask / 2u) return; /* not yet */
+            if ((next ^ s.at) & ~7u) endFrame(s, Status::Missed, 0u, next);
+            else return launchStream(s, true, next);
+        }
+        if (s.phase == StreamPhase::Running) {
+            /* The core halts a transaction it could not send. If not, do it here. */
+            if (!s.stopping && ((next - s.at) & kFrameMask) > 8u && ((next - s.at) & kFrameMask) < 0x2000u) {
+                auto &slot = *s.slot;
+                s.slot = nullptr;
+                miss(slot, static_cast<uint16_t>(next));
+                s.stopping = true;
+                disable(s.channel);
+            }
+            return;
+        }
+        auto &slot = s.slots[frame % kFrameSlots];
+        /* Eleven bits are all the hardware has. The caller expires old slots. */
+        if (slot.state != SlotState::Armed || (slot.frame & 0x7ffu) != frame) return;
+        /* An IN packet goes first, so that its complete-splits fit into the frame.
+         * An OUT packet follows the start-splits of interrupt endpoints. Its last
+         * part goes out in microframe 5 at the latest. */
+        const uint32_t parts = splitCount(s.in ? s.target.max_packet : slot.length);
+        const uint32_t limit = 6u - parts;
+        const uint32_t last = s.in && limit > 2u ? 2u : limit;
+        const uint32_t first = s.in ? 0u : limit < 2u ? limit : 2u;
+        if (microframe < first) return;
+        if (microframe > last) return miss(slot, static_cast<uint16_t>(next));
+        slot.state = SlotState::Running;
+        s.slot = &slot;
+        launchStream(s, false, next);
+    }
+
+    /* Start-of-frame work. Runs only while a channel waits for a microframe or a
+     * stream has frames to send. */
     void microframe() noexcept {
-        const uint32_t now = bus_->rd32(kHfnum) & 7u;
+        const uint32_t count = frame();
+        const uint32_t now = count & 7u;
         bool waiting = false;
+        for (auto &s : streams_) {
+            if (!s.open || (!s.used && s.phase == StreamPhase::Idle)) continue;
+            waiting = true;
+            streamMicroframe(s, (count + 1u) & kFrameMask);
+        }
+        if (waiting) {
+            const uint32_t over = ((count - kTickMicroframe) & kFrameMask) >> 3;
+            if (over != ticked_) tick_ = true;
+            ticked_ = over;
+        }
         for (unsigned i = 0u; i < channels_; ++i) {
             auto &c = ch_[i];
             const bool periodic = c.transfer.target.type == Type::Interrupt;
@@ -519,7 +884,10 @@ private:
     Bus *bus_;
     unsigned channels_ = 0u;
     uint32_t finished_ = 0u;
+    uint32_t ticked_ = 0u;
     bool port_changed_ = false;
+    bool tick_ = false;
+    Stream streams_[kStreams]{};
     Channel ch_[kMaxChannels]{};
 };
 

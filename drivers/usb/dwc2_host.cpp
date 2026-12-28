@@ -19,7 +19,11 @@
  * keyboard asks for 1 ms on three endpoints. Each split transaction needs
  * start-of-frame interrupts, about 8,000 a second at that rate.
  *
- * Isochronous endpoints (USB audio) are refused: the engine has no support. */
+ * Isochronous endpoints (USB audio) are supported for full-speed devices behind
+ * the hub. A pipe keeps one host channel and its bounce buffer, which holds eight
+ * frames. Audio software writes its samples into the buffer of a queued request as
+ * little as 1.5 ms before they play, so OUT data is copied again in each of the two
+ * frames before its own. The interrupt handler wakes the worker once a frame. */
 
 #include "dwc2_host.hpp"
 
@@ -140,10 +144,19 @@ constexpr IOReturn kOverrun = static_cast<IOReturn>(0xe00002e8U);
 constexpr IOReturn kPipeStalled = static_cast<IOReturn>(0xe000404fU);
 constexpr IOReturn kCannotRaisePower = static_cast<IOReturn>(0xe00002e3U);
 
-constexpr uint32_t kPipes = 48u, kQueue = 16u, kChannels = 8u;
+/* As AppleUSBXHCI reports them for isochronous transfers. */
+constexpr IOReturn kMissedFrame = static_cast<IOReturn>(0xe00002beU);
+constexpr IOReturn kTooOld = static_cast<IOReturn>(0xe00002eeU);
+constexpr IOReturn kTooNew = static_cast<IOReturn>(0xe00002efU);
+
+/* AppleUSBAudio keeps up to 64 requests queued on a pipe. */
+constexpr uint32_t kPipes = 48u, kQueue = 128u, kChannels = 8u;
 constexpr uint32_t kBounce = 16384u;
 constexpr uint64_t kPollFloorUs = 4000u;
 constexpr uint64_t kIdleUs = 1000000u;
+static_assert(dwc2::kFrameSlots * dwc2::kFrameStride <= kBounce);
+constexpr uint64_t kFramesAhead = 4u, kFramesFresh = 2u;
+constexpr uint64_t kFrameHorizon = 895u; /* the limit of AppleUSBXHCI */
 
 struct Setup {
     uint8_t type, request;
@@ -161,6 +174,18 @@ struct Bus {
     }
 };
 
+/* IOUSBHostIsochronousTransaction of the macOS SDK (IOUSBHostIOSource.h). */
+struct Transaction {
+    IOReturn status;
+    uint32_t requested, offset, completed;
+    uint64_t time;
+    uint32_t options;
+} __attribute__((packed));
+static_assert(sizeof(Transaction) == 28u);
+constexpr uint32_t kTransactionWraps = 1u;
+/* A caller that stores this as the time wants it left alone (AppleUSBXHCI). */
+constexpr uint64_t kKeepTime = 0xe0005108u;
+
 enum class Stage : uint8_t { Setup, Data, Status };
 
 struct Pipe {
@@ -175,6 +200,28 @@ struct Pipe {
     uint32_t done, chunk;     /* bytes moved for the first request; the running transfer */
     uint64_t due_us;
     AppleUSBHostRequest *queue[kQueue];
+};
+
+/* An isochronous pipe. The index is also the engine's stream index. */
+struct Stream {
+    Pipe *pipe;
+    uint32_t channel, interval; /* interval in frames */
+    uint32_t transaction;     /* the next one of the first request to complete */
+    uint64_t free_from;       /* first frame after the queued requests */
+    uint64_t start[kQueue];   /* first frame of each queued request */
+    IOReturn failure;
+    bool moved;               /* a frame of the first request succeeded */
+};
+
+/* For the bring-up trace, which a separate thread writes: the log goes to the SD
+ * card, and the worker must not wait for that. */
+struct Seen {
+    uint32_t endpoint, first, error;
+    uint32_t good, bad;
+};
+
+struct Moment {
+    uint64_t microframe, time; /* time is when the microframe began */
 };
 
 struct Finished {
@@ -198,6 +245,11 @@ struct State {
     Pipe pipes[kPipes];
     Route routes[128];
     Pipe *owner[kChannels];
+    uint32_t reserved;        /* channels that belong to streams */
+    Stream streams[dwc2::kStreams];
+    Seen seen[2];             /* OUT, IN */
+    bool reporting;
+    dwc2::FrameClock clock;   /* under spin */
     Finished finished[kPipes * kQueue];
     uint32_t finished_head, finished_count;
     uint32_t signalled;       /* also the address the worker sleeps on */
@@ -258,9 +310,27 @@ void interrupt(OSObject *, void *, IOService *, int) noexcept {
     kpi_IOSimpleLockLock(g->spin);
     const bool finished = g->host.service() != 0u;
     const bool port = g->host.takePortChange();
+    const bool tick = g->host.takeTick();
     kpi_IOSimpleLockUnlock(g->spin);
     if (port) __atomic_store_n(&g->port_changed, 1u, __ATOMIC_SEQ_CST);
-    if (finished || port) kick();
+    if (finished || port || tick) kick();
+}
+
+/* The bus's microframe number, extended to 64 bits, and when it began. */
+Moment moment() noexcept {
+    uint32_t counter;
+    uint64_t time, value;
+    {
+        Spin held;
+        counter = g->bus.rd32(dwc2::kHfnum);
+        time = kpi_mach_absolute_time();
+        value = g->clock.extend(counter, now_usec());
+    }
+    /* The upper half counts the 60 MHz clocks left in the microframe. */
+    const uint32_t left = counter >> 16;
+    uint64_t age = 0u;
+    kpi_nanoseconds_to_absolutetime(left < 7500u ? (7500u - left) * 1000u / 60u : 0u, &age);
+    return {value, time - age};
 }
 
 /* The caller holds no lock. */
@@ -453,7 +523,301 @@ void stop_channel(Pipe &p) noexcept {
     settle(channel);
 }
 
+/* ---- Isochronous pipes. The caller holds lock. ---- */
+
+Stream *stream_of(const Pipe &p) noexcept {
+    for (auto &s : g->streams)
+        if (s.pipe == &p) return &s;
+    return nullptr;
+}
+unsigned index_of(const Stream &s) noexcept { return static_cast<unsigned>(&s - g->streams); }
+
+Transaction *transactions_of(const AppleUSBHostRequest *r) noexcept {
+    return call<Transaction *>(r, kpi::kSlotUsbReqGetTransactionList);
+}
+uint32_t count_of(const AppleUSBHostRequest *r) noexcept {
+    return call<uint32_t>(r, kpi::kSlotUsbReqGetNumTransactions);
+}
+
+/* Copy one piece between a transaction, `at` bytes into it, and the bounce buffer. */
+void copy(const Pipe &p, const AppleUSBHostRequest *r, const Transaction &t, uint32_t at,
+          uint8_t *bounce, uint32_t bytes) noexcept {
+    auto *memory = buffer_of(r);
+    uint64_t offset = static_cast<uint64_t>(t.offset) + at;
+    /* For a wrapping request the I/O length is the length of the descriptor. */
+    /* prepare() limits it to that. */
+    const uint64_t end = (t.options & kTransactionWraps) ? call<uint64_t>(r, kpi::kSlotUsbReqGetIOLength) : 0u;
+    while (bytes) {
+        if (end && offset >= end) offset -= end;
+        const uint32_t size = end && bytes > end - offset ? static_cast<uint32_t>(end - offset) : bytes;
+        if (p.in) (void)kpi_IOMemoryDescriptor_writeBytes(memory, offset, bounce, size);
+        else (void)kpi_IOMemoryDescriptor_readBytes(memory, offset, bounce, size);
+        offset += size;
+        bounce += size;
+        bytes -= size;
+    }
+}
+
+/* Fill in the next transaction. update() copies it to the frame list of older
+ * clients, one entry per call, and AppleUSBAudio reads that while a request runs. */
+void report(Stream &s, IOReturn status, uint32_t bytes, uint64_t time) noexcept {
+    const auto *r = s.pipe->queue[s.pipe->head];
+    Transaction &t = transactions_of(r)[s.transaction++];
+    t.completed = bytes;
+    if (t.time != kKeepTime) t.time = time;
+    __asm__ volatile("dmb ish" ::: "memory");
+    t.status = status;
+    s.pipe->done += bytes;
+    if (status == kIOReturnSuccess) s.moved = true;
+    else s.failure = status;
+    (void)call<IOReturn>(r, kpi::kSlotUsbReqUpdate);
+}
+
+void finish_stream(Stream &s, IOReturn status) noexcept {
+    s.transaction = 0u;
+    s.moved = false;
+    s.failure = kIOReturnSuccess;
+    finish(*s.pipe, status);
+}
+
+void settle_frame(Stream &s, uint64_t frame, const dwc2::FrameResult &result, const Moment &now) noexcept {
+    const Pipe &p = *s.pipe;
+    const auto *r = p.queue[p.head];
+    const Transaction &t = transactions_of(r)[s.transaction];
+    IOReturn status = result.status == Status::Done     ? kIOReturnSuccess
+                      : result.status == Status::Missed ? kMissedFrame
+                      : result.status == Status::Babble ? kOverrun
+                                                        : kNotResponding;
+    uint32_t bytes = 0u;
+    if (status == kIOReturnSuccess && p.in) {
+        const uint8_t *bounce = g->bounce + s.channel * kBounce +
+                                dwc2::Host<Bus>::frameOffset(static_cast<uint32_t>(frame));
+        for (unsigned i = 0u; i < result.parts; ++i) {
+            uint32_t size = result.part[i];
+            if (size > t.requested - bytes) {
+                size = t.requested - bytes;
+                status = kOverrun;
+            }
+            copy(p, r, t, bytes, const_cast<uint8_t *>(bounce) + i * dwc2::kPartStride, size);
+            bytes += size;
+        }
+    } else if (status == kIOReturnSuccess) {
+        bytes = result.actual;
+    }
+    /* The end of the microframe in which the frame was over. */
+    const uint64_t began = frame * 8u;
+    const uint64_t over = began + ((result.microframe - began) & 0x3fffu) + 1u;
+    uint64_t ago = 0u;
+    if (now.microframe > over) kpi_nanoseconds_to_absolutetime((now.microframe - over) * 125000u, &ago);
+
+    Seen &seen = g->seen[p.in];
+    seen.endpoint = (static_cast<uint32_t>(p.target.address) << 8) | (p.in ? 0x80u : 0u) | p.target.endpoint;
+    if (status == kIOReturnSuccess) {
+        if (!seen.good++) seen.first = (static_cast<uint32_t>(result.parts) << 16) | bytes;
+    } else if (!seen.bad++) {
+        seen.error = (static_cast<uint32_t>(result.status) << 24) | (result.why & 0xffffffu);
+    }
+    report(s, status, bytes, now.time - ago);
+}
+
+/* Complete the frames that are over, in order. */
+void harvest(Stream &s, const Moment &now) noexcept {
+    Pipe &p = *s.pipe;
+    const unsigned index = index_of(s);
+    const uint64_t current = now.microframe >> 3;
+    while (p.count) {
+        const uint64_t frame = s.start[p.head] + static_cast<uint64_t>(s.transaction) * s.interval;
+        const auto number = static_cast<uint32_t>(frame);
+        dwc2::FrameResult result;
+        bool over;
+        {
+            Spin held;
+            if (frame < current) g->host.expire(index, number);
+            over = g->host.take(index, number, result);
+            __asm__ volatile("dsb sy" ::: "memory"); /* the interrupt's registers before the data */
+            if (!over && frame < current && g->host.slotState(index, number) == dwc2::SlotState::Free) {
+                result = {};
+                result.status = Status::Missed;
+                result.microframe = static_cast<uint16_t>((frame * 8u + 7u) & 0x3fffu);
+                over = true;
+            }
+        }
+        if (!over) return;
+        settle_frame(s, frame, result, now);
+        if (s.transaction < count_of(p.queue[p.head])) continue;
+        /* A lost frame shows in its own status. AppleUSBAudio restarts the stream
+         * when the request fails, so that is for requests that moved nothing. */
+        finish_stream(s, s.moved ? kIOReturnSuccess : s.failure);
+    }
+}
+
+/* Hand the next frames to the engine, with fresh data. */
+void feed(Stream &s, const Moment &now) noexcept {
+    const Pipe &p = *s.pipe;
+    const unsigned index = index_of(s);
+    const uint64_t current = now.microframe >> 3;
+    uint32_t transaction = s.transaction;
+    for (uint32_t n = 0u; n < p.count;) {
+        const uint32_t entry = (p.head + n) % kQueue;
+        const auto *r = p.queue[entry];
+        if (transaction >= count_of(r)) {
+            transaction = 0u;
+            ++n;
+            continue;
+        }
+        const uint64_t frame = s.start[entry] + static_cast<uint64_t>(transaction) * s.interval;
+        if (frame > current + kFramesAhead) return;
+        const Transaction &t = transactions_of(r)[transaction++];
+        if (frame <= current) continue;
+        const auto number = static_cast<uint32_t>(frame);
+        dwc2::SlotState state;
+        {
+            Spin held;
+            state = g->host.slotState(index, number);
+        }
+        const bool armed = state == dwc2::SlotState::Armed;
+        if (state != dwc2::SlotState::Free && !armed) continue;
+        if (!p.in && (!armed || frame <= current + kFramesFresh)) {
+            copy(p, r, t, 0u, g->bounce + s.channel * kBounce + dwc2::Host<Bus>::frameOffset(number),
+                 t.requested);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        if (armed) continue;
+        Spin held;
+        (void)g->host.arm(index, number, p.in ? 0u : t.requested);
+    }
+}
+
+/* Queue a request. An error goes back to the pipe, which completes the request. */
+IOReturn admit(Stream &s, AppleUSBHostRequest *r) noexcept {
+    Pipe &p = *s.pipe;
+    const auto *list = transactions_of(r);
+    const uint32_t count = count_of(r);
+    if (!list || !count || !buffer_of(r)) return kIOReturnBadArgument;
+    if (!p.in)
+        for (uint32_t i = 0u; i < count; ++i)
+            if (list[i].requested > p.target.max_packet) return kIOReturnBadArgument;
+    const uint64_t current = moment().microframe >> 3;
+    uint64_t start = call<uint64_t>(r, kpi::kSlotUsbReqGetStartFrame);
+    if (!start) start = s.free_from > current + 1u ? s.free_from : current + 2u;
+    const uint64_t end = start + static_cast<uint64_t>(count) * s.interval;
+    if (start < s.free_from || end <= current) return kTooOld;
+    if (start > current + kFrameHorizon) return kTooNew;
+    const uint32_t entry = (p.head + p.count++) % kQueue;
+    p.queue[entry] = r;
+    s.start[entry] = start;
+    s.free_from = end;
+    return kIOReturnSuccess;
+}
+
+/* Take the pipe off the bus. Its requests stay queued. */
+void stop_stream(Stream &s) noexcept {
+    const unsigned index = index_of(s);
+    {
+        Spin held;
+        g->host.stopStream(index);
+    }
+    for (unsigned i = 0u; i < 20u; ++i) {
+        {
+            Spin held;
+            if (g->host.quiet(index)) return;
+        }
+        kpi_IOSleep(1u);
+    }
+    Spin held;
+    g->host.dropStream(index);
+}
+
+void abort_stream(Stream &s, IOReturn status) noexcept {
+    const Moment now = moment();
+    harvest(s, now);
+    stop_stream(s);
+    while (s.pipe->count) {
+        const uint32_t count = count_of(s.pipe->queue[s.pipe->head]);
+        while (s.transaction < count) report(s, status, 0u, now.time);
+        finish_stream(s, status);
+    }
+    s.free_from = 0u;
+}
+
+void run_streams() noexcept {
+    for (auto &s : g->streams) {
+        if (!s.pipe || !s.pipe->count || s.pipe->suspended) continue;
+        const Moment now = moment();
+        harvest(s, now);
+        feed(s, now);
+    }
+}
+
+/* Two lines per direction and the first error, then a total. */
+void report_streams(void *) noexcept {
+    bool first[2] = {}, error = false;
+    for (unsigned i = 0u; i < 1200u; ++i) {
+        kpi_IOSleep(500u);
+        uint32_t good = 0u, bad = 0u;
+        for (unsigned in = 0u; in < 2u; ++in) {
+            Seen seen;
+            {
+                platform::ScopedIoLock held(g->lock);
+                seen = g->seen[in];
+            }
+            good += seen.good;
+            bad += seen.bad;
+            if (seen.good && !first[in]) {
+                first[in] = true;
+                trace("usb: isoc first", seen.endpoint, seen.first);
+            }
+            if (seen.bad && !error) {
+                error = true;
+                trace("usb: isoc error", seen.endpoint, seen.error);
+            }
+        }
+        if (good + bad >= 5000u) return trace("usb: isoc frames ok, bad", good, bad);
+    }
+    /* Nothing much was played. The next pipe starts another watch. */
+    platform::ScopedIoLock held(g->lock);
+    g->reporting = false;
+}
+
+/* Claims a host channel, the highest free one. The caller holds no lock. */
+Stream *open_stream(const dwc2::Target &target, bool in, uint8_t interval) noexcept {
+    for (unsigned attempt = 0u; attempt < 50u; ++attempt) {
+        {
+            platform::ScopedIoLock held(g->lock);
+            Stream *s = nullptr;
+            for (auto &candidate : g->streams)
+                if (!candidate.pipe && !candidate.interval) s = &candidate;
+            if (!s) return nullptr;
+            for (unsigned channel = kChannels; channel-- > 0u;) {
+                if (g->owner[channel] || (g->reserved & (1u << channel))) continue;
+                {
+                    Spin spin;
+                    if (!g->host.openStream(index_of(*s), channel, target, in,
+                                            g->bounce_dma + channel * kBounce)) return nullptr;
+                }
+                *s = {};
+                s->channel = channel;
+                s->interval = 1u << (interval > 6u ? 5u : interval ? interval - 1u : 0u);
+                g->reserved |= 1u << channel;
+                return s;
+            }
+        }
+        kpi_IOSleep(1u);
+    }
+    return nullptr;
+}
+
+void close_stream(Stream &s) noexcept {
+    {
+        Spin held;
+        g->host.closeStream(index_of(s));
+    }
+    g->reserved &= ~(1u << s.channel);
+    s = {};
+}
+
 void abort(Pipe &p, IOReturn status) noexcept {
+    if (Stream *s = stream_of(p)) return abort_stream(*s, status);
     stop_channel(p);
     while (p.count) finish(p, status);
 }
@@ -465,11 +829,15 @@ uint64_t schedule() noexcept {
     unsigned channel = 0u;
     for (auto &p : g->pipes) {
         if (!p.pipe || !p.count || p.channel >= 0 || p.halted || p.suspended) continue;
+        if (p.target.type == Type::Isochronous) {
+            if (next > now + 1000u) next = now + 1000u; /* start-of-frame ticks begin with the first frame */
+            continue;
+        }
         if (p.due_us > now) {
             if (p.due_us < next) next = p.due_us;
             continue;
         }
-        while (channel < kChannels && g->owner[channel]) ++channel;
+        while (channel < kChannels && (g->owner[channel] || (g->reserved & (1u << channel)))) ++channel;
         if (channel == kChannels) break; /* a finished channel wakes the worker */
         begin(p, channel);
     }
@@ -482,6 +850,7 @@ void worker(void *) noexcept {
         uint64_t next;
         {
             platform::ScopedIoLock held(g->lock);
+            run_streams();
             for (unsigned i = 0u; i < kChannels; ++i) {
                 if (!g->owner[i]) continue;
                 bool idle;
@@ -616,26 +985,41 @@ IOReturn add_pipe(AppleUSBHostController *self, const uint8_t *endpoint, const v
     if (!endpoint || address >= 128u) return kIOReturnBadArgument;
     const auto type = static_cast<Type>(endpoint[3] & 3u);
     const auto max_packet = static_cast<uint16_t>((endpoint[4] | endpoint[5] << 8) & 0x7ff);
-    if (type == Type::Isochronous) return kIOReturnUnsupported;
     if (!max_packet) return kIOReturnBadArgument;
+    dwc2::Target target;
+    {
+        platform::ScopedIoLock held(g->lock);
+        const Route &route = g->routes[address];
+        target.address = static_cast<uint8_t>(address);
+        target.endpoint = endpoint[2] & 15u;
+        target.max_packet = max_packet;
+        target.speed = engine_speed(speed);
+        target.type = type;
+        target.hub = route.hub;
+        target.hub_port = route.port;
+    }
+    const bool in = (endpoint[2] & 0x80u) != 0u;
+    Stream *stream = nullptr;
+    if (type == Type::Isochronous) {
+        /* High-speed isochronous endpoints need no splits, but other scheduling. */
+        if (target.speed != Speed::Full || !target.hub) return kIOReturnUnsupported;
+        stream = open_stream(target, in, endpoint[6]);
+        if (!stream) return kIOReturnNoResources;
+    }
     auto *pipe = kpi_IOUSBHostPipe_withDescriptorsAndOwners(endpoint, configuration, self, device,
                                                            interface, speed, address);
-    if (!pipe) return kIOReturnNoMemory;
 
     platform::ScopedIoLock held(g->lock);
+    if (!pipe) {
+        if (stream) close_stream(*stream);
+        return kIOReturnNoMemory;
+    }
     for (auto &p : g->pipes) {
         if (p.pipe) continue;
         p = {};
-        const Route &route = g->routes[address];
-        p.target.address = static_cast<uint8_t>(address);
-        p.target.endpoint = endpoint[2] & 15u;
-        p.target.max_packet = max_packet;
-        p.target.speed = engine_speed(speed);
-        p.target.type = type;
-        p.target.hub = route.hub;
-        p.target.hub_port = route.port;
+        p.target = target;
         p.toggle = Pid::Data0;
-        p.in = (endpoint[2] & 0x80u) != 0u;
+        p.in = in;
         p.channel = -1;
         if (type == Type::Interrupt) {
             uint32_t interval = endpoint[6] ? endpoint[6] : 1u;
@@ -649,8 +1033,14 @@ IOReturn add_pipe(AppleUSBHostController *self, const uint8_t *endpoint, const v
         }
         p.pipe = pipe;
         out = pipe;
+        if (stream) {
+            stream->pipe = &p;
+            if (!in) uconsole::enable_speaker();
+            if (!g->reporting) g->reporting = kpi_IOCreateThread(report_streams, nullptr) != nullptr;
+        }
         return kIOReturnSuccess;
     }
+    if (stream) close_stream(*stream);
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(pipe));
     return kIOReturnNoResources;
 }
@@ -690,6 +1080,10 @@ IOReturn io(AppleUSBHostController *, AppleUSBHostRequest *request) noexcept {
         if (!p) refused = kIOReturnNoDevice;
         else if (p->target.type == Type::Control && !setup_of(request)) refused = kIOReturnBadArgument;
         else if (p->count == kQueue) refused = kIOReturnBusy;
+        else if (Stream *s = stream_of(*p)) {
+            const IOReturn result = admit(*s, request);
+            if (result != kIOReturnSuccess) return result;
+        }
         else p->queue[(p->head + p->count++) % kQueue] = request;
     }
     if (refused != kIOReturnSuccess) complete(request, refused, 0u);
@@ -711,6 +1105,7 @@ IOReturn close_pipe(AppleUSBHostController *self, IOUSBHostPipe *pipe) noexcept 
         platform::ScopedIoLock held(g->lock);
         if (Pipe *p = find(pipe)) {
             abort(*p, kIOReturnAborted);
+            if (Stream *s = stream_of(*p)) close_stream(*s);
             *p = {};
         }
     }
@@ -735,6 +1130,11 @@ IOReturn adjust_pipe(AppleUSBHostController *, IOUSBHostPipe *pipe, PipeDescript
     platform::ScopedIoLock held(g->lock);
     Pipe *p = find(pipe);
     if (!p || !max_packet) return kIOReturnBadArgument;
+    if (const Stream *s = stream_of(*p)) {
+        Spin spin;
+        if (max_packet != p->target.max_packet && !g->host.resizeStream(index_of(*s), max_packet))
+            return kIOReturnBusy;
+    }
     p->target.max_packet = max_packet;
     return kIOReturnSuccess;
 }
@@ -745,7 +1145,9 @@ void suspend(IOUSBHostDevice *device, bool stop) noexcept {
     for (auto &p : g->pipes) {
         if (!p.pipe || !p.target.address || p.target.address != address) continue;
         p.suspended = stop;
-        if (stop) stop_channel(p); /* the request stays queued */
+        if (!stop) continue;
+        if (Stream *s = stream_of(p)) stop_stream(*s);
+        else stop_channel(p); /* the request stays queued */
     }
     if (!stop) kick();
 }
@@ -772,11 +1174,25 @@ void *no_dma_command(AppleUSBHostController *, uint32_t, uint32_t) noexcept { re
 bool no_filter(AppleUSBHostController *, IOFilterInterruptEventSource *) noexcept { return false; }
 void no_interrupt(AppleUSBHostController *, IOInterruptEventSource *, int) noexcept {}
 
-uint64_t microframes(AppleUSBHostController *) noexcept { return now_usec() / 125u; }
+/* The counter is extended here, so Apple's count of its wraps is not needed. */
+uint64_t microframes(AppleUSBHostController *) noexcept { return moment().microframe; }
 uint64_t microframe_number(AppleUSBHostController *, uint64_t, uint64_t raw) noexcept { return raw; }
-uint64_t reference_microframe(AppleUSBHostController *self, uint64_t *time) noexcept {
-    if (time) *time = kpi_mach_absolute_time();
-    return microframes(self);
+uint64_t reference_microframe(AppleUSBHostController *, uint64_t *time) noexcept {
+    const Moment now = moment();
+    if (time) *time = now.time;
+    return now.microframe;
+}
+
+/* AppleUSBHostController computes the time from a reference taken when the
+ * controller powers on, before the port reset that restarts the counter. AppleUSBXHCI
+ * renews it at each wrap of its counter. Read the hardware each time instead. */
+IOReturn current_microframe(AppleUSBHostController *, uint64_t &microframe, uint64_t &time) noexcept {
+    microframe = time = 0u;
+    if (!(g->bus.rd32(dwc2::kHprt) & dwc2::kPortEnabled)) return kCannotRaisePower; /* as Apple's */
+    const Moment now = moment();
+    microframe = now.microframe;
+    time = now.time;
+    return kIOReturnSuccess;
 }
 
 IOReturn create_ports(AppleUSBHostController *self) noexcept {
@@ -887,6 +1303,8 @@ bool make_classes() noexcept {
     set_vslot(c, kpi::kSlotUsbHcGetRawMicroFrameCount, microframes);
     set_vslot(c, kpi::kSlotUsbHcMakeMicroframeNumber, microframe_number);
     set_vslot(c, kpi::kSlotUsbHcGenerateRawRefMicroframe, reference_microframe);
+    set_vslot(c, kpi::kSlotUsbHcCurrentMicroframe, current_microframe);
+    set_vslot(c, kpi::kSlotUsbHcReferenceMicroframe, current_microframe);
     set_vslot(c, kpi::kSlotUsb20SetupSplitRouting, set_route);
     set_vslot(c, kpi::kSlotUsb20CreateSetAddressPipeGated, create_set_address_pipe);
     set_vslot(c, kpi::kSlotUsb20AddressInUse, address_in_use);

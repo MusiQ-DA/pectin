@@ -42,6 +42,8 @@
       "constant": "kVtableSlotsAppleUSB20HostController",
       "methods": {
         "kSlotUsb20ClosePipeGated": [329, "__ZN24AppleUSB20HostController14closePipeGatedEP13IOUSBHostPipe"],
+        "kSlotUsbHcCurrentMicroframe": [345, "__ZN22AppleUSBHostController17currentMicroframeERyS0_"],
+        "kSlotUsbHcReferenceMicroframe": [346, "__ZN22AppleUSBHostController19referenceMicroframeERyS0_"],
         "kSlotUsb20SetupSplitRouting": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
         "kSlotUsb20CreateSetAddressPipeGated": [388, "___cxa_pure_virtual"],
         "kSlotUsb20AddressInUse": [390, "___cxa_pure_virtual"]
@@ -54,11 +56,15 @@
     "__ZTV17AppleUSBIORequest": {
       "count": 85,
       "methods": {
+        "kSlotUsbReqUpdate": [43, "__ZN17AppleUSBIORequest6updateEv"],
         "kSlotUsbReqComplete": [45, "__ZN17AppleUSBIORequest8completeEv"],
         "kSlotUsbReqCancel": [46, "__ZN17AppleUSBIORequest6cancelEv"],
         "kSlotUsbReqGetBuffer": [48, "__ZNK17AppleUSBIORequest9getBufferEv"],
         "kSlotUsbReqGetIOLength": [50, "__ZNK17AppleUSBIORequest11getIOLengthEv"],
         "kSlotUsbReqGetRequest": [52, "__ZNK17AppleUSBIORequest10getRequestEv"],
+        "kSlotUsbReqGetStartFrame": [53, "__ZNK17AppleUSBIORequest13getStartFrameEv"],
+        "kSlotUsbReqGetTransactionList": [54, "__ZNK17AppleUSBIORequest18getTransactionListEv"],
+        "kSlotUsbReqGetNumTransactions": [55, "__ZNK17AppleUSBIORequest18getNumTransactionsEv"],
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],
