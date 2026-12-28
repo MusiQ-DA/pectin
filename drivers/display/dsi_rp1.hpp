@@ -26,6 +26,9 @@ uint32_t backlight_level() noexcept;
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept;
 void wait_frame() noexcept;
 
+/* Bring-up trace: log the live scanout, link and backlight-pin state. */
+void trace_state() noexcept;
+
 /* Standalone test-pattern bring-up (allocates the framebuffer). */
 bool bringup() noexcept;
 

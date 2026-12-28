@@ -3323,9 +3323,18 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
 void trace_uconsole_flip(DisplayState &d, uint32_t idx, const Raster &layout) noexcept {
     static uint32_t flips = 0u;
     const uint32_t n = ++flips;
-    if (n > 4u && n != 10u && n != 30u && n != 100u && n % 300u != 0u) return;
-    const uint8_t *pixels = idx ? reinterpret_cast<const uint8_t *>(d.scan1.pixels) : d.fb_pixels;
+    uint8_t *pixels = idx ? reinterpret_cast<uint8_t *>(d.scan1.pixels) : d.fb_pixels;
     if (!pixels) return;
+    /* A visible stripe tells a dark picture from a dead scanout: red = buffer 0, green = buffer 1. */
+    const uint32_t stripe_words = 64u * d.fb.stride / 4u;
+    for (uint32_t i = 0u; i < stripe_words; ++i)
+        reinterpret_cast<volatile uint32_t *>(pixels)[i] = idx ? 0xff00ff00u : 0xffff0000u;
+    cpu_cache_clean_inv(pixels, stripe_words * 4u);
+    platform::dsb_sy();
+    if (n != 1u && n != 30u && n != 100u && n != 300u) return;
+    /* Brightness map, one hex digit (0-f) per cell. */
+    char map[16u * 17u];
+    uint32_t used = 0u;
     uint32_t lit = 0u, sample = 0u;
     for (uint32_t y = 0u; y < 16u; ++y) {
         for (uint32_t x = 0u; x < 16u; ++x) {
@@ -3334,13 +3343,19 @@ void trace_uconsole_flip(DisplayState &d, uint32_t idx, const Raster &layout) no
                 d.fb.width / 32u + x * d.fb.width / 16u;
             cpu_cache_clean_inv(const_cast<uint32_t *>(p), 4u);
             const uint32_t value = *reinterpret_cast<const volatile uint32_t *>(p);
+            const uint32_t red = (value >> 16) & 0xffu, green = (value >> 8) & 0xffu, blue = value & 0xffu;
+            const uint32_t peak = red > green ? (red > blue ? red : blue) : (green > blue ? green : blue);
+            map[used++] = "0123456789abcdef"[peak >> 4];
             if (!(value & 0xffffffu)) continue;
             ++lit;
             sample = value;
         }
+        map[used++] = y == 15u ? '\0' : '\n';
     }
     uconsole::debug_event("flip", n, idx);
     uconsole::debug_event("  lit", lit, sample);
+    uconsole::debug_log(map);
+    uconsole_display::trace_state();
     if (layout.width) uconsole::debug_event("  layout", (layout.width << 16) | layout.height, layout.pitch);
 }
 

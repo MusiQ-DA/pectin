@@ -528,6 +528,16 @@ bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     return true;
 }
 
+void trace_state() noexcept {
+    if (!g.ready) return;
+    uconsole::debug_event("  addr", g.dma.rd32(dsi::kDmaAddrHigh), g.dma.rd32(dsi::kDmaAddrLow));
+    uconsole::debug_event("  dma", g.dma.rd32(dsi::kDmaStatus), g.dma.rd32(dsi::kDmaIrqFlags));
+    uconsole::debug_event("  panic", g.dma.rd32(dsi::kDmaPanics), g.dma.rd32(dsi::kDmaControl));
+    uconsole::debug_event("  int", g.host.rd32(dsi::kDsiIntSt0), g.host.rd32(dsi::kDsiIntSt1));
+    uconsole::debug_event("  mode", g.host.rd32(dsi::kDsiModeCfg), g.host.rd32(dsi::kDsiPhyStatus));
+    uconsole::debug_event("  pins", g.rio.rd32(uconsole::kRioOut), g.rio.rd32(uconsole::kRioOe));
+}
+
 void wait_frame() noexcept {
     if (!g.ready) return;
     for (uint32_t i = 0u; i < 25u; ++i) {
