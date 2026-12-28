@@ -33,3 +33,27 @@ sudo dd if="/dev/r$DISK" of="$tmp" bs=512 skip="$lba" count=4 2>/dev/null
 echo "--- Pectin SD debug log (disk $DISK, LBA $lba) ---"
 tr -d '\0' < "$tmp"
 echo "--- end ---"
+
+# Also verify the installed kernel against the local build, to tell whether the
+# in-place update actually reached the card.
+if command -v mcopy >/dev/null 2>&1; then
+    boot_part=$(diskutil list "/dev/$DISK" 2>/dev/null | awk '/BOOT/ {print $NF; exit}')
+    if [[ -n "$boot_part" ]]; then
+        bimg=$(mktemp)
+        trap 'rm -f "$tmp" "$bimg" "$bimg.kernel"' EXIT
+        sudo dd if="/dev/r$boot_part" of="$bimg" bs=4m 2>/dev/null
+        sudo chown "$(id -u):$(id -g)" "$bimg"
+        MTOOLS_SKIP_CHECK=1 mcopy -o -i "$bimg" ::/kernel_2712.img "$bimg.kernel" 2>/dev/null || true
+        if [[ -f "$bimg.kernel" ]]; then
+            sd_hash=$(shasum -a 256 "$bimg.kernel" | awk '{print $1}')
+            echo "--- SD BOOT/kernel_2712.img sha256: $sd_hash"
+            if [[ -f "$(dirname "$0")/../../build/output/BOOT/kernel_2712.img" ]]; then
+                local_hash=$(shasum -a 256 "$(dirname "$0")/../../build/output/BOOT/kernel_2712.img" | awk '{print $1}')
+                echo "--- local build/output/BOOT/kernel_2712.img sha256: $local_hash"
+                [[ "$sd_hash" == "$local_hash" ]] && echo "--- kernel MATCHES local build" || echo "--- kernel DIFFERS from local build"
+            fi
+        else
+            echo "--- could not read kernel_2712.img from BOOT partition"
+        fi
+    fi
+fi
