@@ -225,6 +225,30 @@ void debug_log_hex(const char *label, uint32_t value) noexcept {
     debug_log(line);
 }
 
+void debug_event(const char *label, uint32_t a, uint32_t b) noexcept {
+    static uint32_t events = 0u;
+    if (!g.lock || !label) return;
+    platform::ScopedIoLock held(g.lock);
+    if (events >= 60u) return;
+    ++events;
+    char line[64];
+    size_t pos = 0u;
+    const auto hex = [&](uint32_t value) noexcept {
+        static constexpr char kHex[] = "0123456789abcdef";
+        int shift = 28;
+        while (shift > 0 && !((value >> shift) & 0xfu)) shift -= 4;
+        for (; shift >= 0; shift -= 4) line[pos++] = kHex[(value >> shift) & 0xfu];
+        line[pos++] = ' ';
+    };
+    hex(static_cast<uint32_t>(now_usec() / 1000u));
+    for (size_t i = 0u; label[i] && pos < 40u; ++i) line[pos++] = label[i];
+    line[pos++] = ' ';
+    hex(a);
+    hex(b);
+    line[pos] = 0;
+    debug_log(line);
+}
+
 void debug_flush() noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }

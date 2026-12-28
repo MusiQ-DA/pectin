@@ -1712,6 +1712,7 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
             d.blanked = blank;
             kpi_IOLockUnlock(d.fb_lock);
         }
+        uconsole::debug_event("blank", blank ? 1u : 0u, 0u);
         uconsole_display::set_backlight(blank ? 0u : uconsole::kBacklightDefaultLevel);
         return true;
     }
@@ -2153,6 +2154,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             if (uconsole::present() && args->scalarInput && args->scalarInputCount >= 1u) {
                 const uint32_t fixed = static_cast<uint32_t>(
                     args->scalarInput[0] > 0xffffffffULL ? 0xffffffffu : args->scalarInput[0]);
+                uconsole::debug_event("bright", fixed, backlight::levelFromFixed(fixed));
                 uconsole_display::set_backlight(backlight::levelFromFixed(fixed));
                 ret = kIOReturnSuccess;
             } else {
@@ -3317,11 +3319,37 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
     return false;
 }
 
+/* Bring-up trace: how much of a presented buffer is not black, on a 16x16 grid. */
+void trace_uconsole_flip(DisplayState &d, uint32_t idx, const Raster &layout) noexcept {
+    static uint32_t flips = 0u;
+    const uint32_t n = ++flips;
+    if (n > 4u && n != 10u && n != 30u && n != 100u && n % 300u != 0u) return;
+    const uint8_t *pixels = idx ? reinterpret_cast<const uint8_t *>(d.scan1.pixels) : d.fb_pixels;
+    if (!pixels) return;
+    uint32_t lit = 0u, sample = 0u;
+    for (uint32_t y = 0u; y < 16u; ++y) {
+        for (uint32_t x = 0u; x < 16u; ++x) {
+            const auto *p = reinterpret_cast<const uint32_t *>(
+                pixels + (d.fb.height / 32u + y * d.fb.height / 16u) * d.fb.stride) +
+                d.fb.width / 32u + x * d.fb.width / 16u;
+            cpu_cache_clean_inv(const_cast<uint32_t *>(p), 4u);
+            const uint32_t value = *reinterpret_cast<const volatile uint32_t *>(p);
+            if (!(value & 0xffffffu)) continue;
+            ++lit;
+            sample = value;
+        }
+    }
+    uconsole::debug_event("flip", n, idx);
+    uconsole::debug_event("  lit", lit, sample);
+    if (layout.width) uconsole::debug_event("  layout", (layout.width << 16) | layout.height, layout.pitch);
+}
+
 void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexcept {
     if (d.blocked()) return;
     if (uconsole::present()) {
         const uint64_t pa = scan_phys(d, idx);
         d.scan_layout = layout;
+        trace_uconsole_flip(d, idx, layout);
         (void)uconsole_display::present(pa, d.fb.stride);
         d.scan_front = idx;
         d.scan_address = pa;
@@ -3830,6 +3858,8 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid, bool again 
             // A failed hardware copy must not flip or recycle its destination.
             d.present_failed = blit == CopyResult::Fault;
             if (d.present_failed) d.conversions.failed();
+            if (uconsole::present() && d.rejected_presents < 4u)
+                uconsole::debug_event("reject", static_cast<uint32_t>(blit), sid);
             if (d.present_failed || d.rejected_presents++ < 8u) {
                 klog("[pectin:dual-hdmi] HDMI%u display-id=%u surface %u blit result=%u\n",
                      d.port, d.mfb_display_id, sid, static_cast<uint32_t>(blit));
