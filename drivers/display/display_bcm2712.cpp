@@ -2759,6 +2759,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     for (uint32_t i = 0; i < frame_bytes / 4u; ++i) g_uconsole_fb.as<uint32_t>()[i] = 0xff101010u;
     cpu_cache_clean_inv(g_uconsole_fb.as<uint8_t>(), frame_bytes);
     platform::dsb_sy();
+    uconsole_display::debug_blink(1u);
     if (!uconsole_display::init(g_uconsole_fb.phys, stride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");
         return false;

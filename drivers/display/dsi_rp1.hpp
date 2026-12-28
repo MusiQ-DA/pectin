@@ -29,4 +29,8 @@ void wait_frame() noexcept;
 /* Standalone test-pattern bring-up (allocates the framebuffer). */
 bool bringup() noexcept;
 
+/* Diagnostic: pulse the backlight `count` times (visible even if the panel
+ * has no image). Used to signal bring-up progress during hardware debug. */
+void debug_blink(uint32_t count) noexcept;
+
 }  // namespace pectin::uconsole_display

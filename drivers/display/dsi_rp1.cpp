@@ -232,7 +232,7 @@ bool panelInit() noexcept {
         delayMs(panel_cwu50::kResetHoldMs);
     }
 
-    setLpCommands(true);
+    setLpCommands(false);
     if (!dcsWrite(dsi::kDcsSetTearOn, 0x00u, true) ||
         !dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
     delayMs(panel_cwu50::kSlpOutWaitMs);
@@ -381,8 +381,16 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.stride = stride_bytes;
     setupOutputPins();
     configureClocks();
-    if (!hostInit()) return false;
-    if (!panelInit()) return false;
+    if (!hostInit()) {
+        klog("[pectin:uconsole] DSI host init failed\n");
+        debug_blink(3u);
+        return false;
+    }
+    if (!panelInit()) {
+        klog("[pectin:uconsole] panel init failed\n");
+        debug_blink(5u);
+        return false;
+    }
 
     // Switch to video mode and start the DMA scanout.
     const uint32_t vid_mode = dsi::kDsiVidModeBurst |
@@ -420,6 +428,17 @@ void set_backlight(uint32_t level) noexcept {
 }
 
 uint32_t backlight_level() noexcept { return g.backlight_level; }
+
+void debug_blink(uint32_t count) noexcept {
+    if (!g.host.valid() && !mapBlocks()) return;
+    setupOutputPins();
+    for (uint32_t i = 0; i < count; ++i) {
+        applyBacklight(9u);
+        delayMs(250u);
+        applyBacklight(0u);
+        delayMs(200u);
+    }
+}
 
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     if (!g.ready) return false;
