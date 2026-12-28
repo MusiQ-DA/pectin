@@ -29,7 +29,8 @@ total=$(diskutil info "/dev/$DISK" | sed -n 's/.*exactly \([0-9][0-9]*\) 512-Byt
 lba=$(( total - 64 ))
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-sudo dd if="/dev/r$DISK" of="$tmp" bs=512 skip="$lba" count=4 2>/dev/null
+sudo -v
+sudo dd if="/dev/r$DISK" of="$tmp" bs=512 skip="$lba" count=4
 echo "--- Pectin SD debug log (disk $DISK, LBA $lba) ---"
 tr -d '\0' < "$tmp"
 echo "--- end ---"
@@ -41,7 +42,10 @@ if command -v mcopy >/dev/null 2>&1; then
     if [[ -n "$boot_part" ]]; then
         bimg=$(mktemp)
         trap 'rm -f "$tmp" "$bimg" "$bimg.kernel"' EXIT
-        sudo dd if="/dev/r$boot_part" of="$bimg" bs=4m 2>/dev/null
+        if ! sudo dd if="/dev/r$boot_part" of="$bimg" bs=4m; then
+            echo "--- could not read BOOT partition ($boot_part)" >&2
+            exit 1
+        fi
         sudo chown "$(id -u):$(id -g)" "$bimg"
         MTOOLS_SKIP_CHECK=1 mcopy -o -i "$bimg" ::/kernel_2712.img "$bimg.kernel" 2>/dev/null || true
         if [[ -f "$bimg.kernel" ]]; then
