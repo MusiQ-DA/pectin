@@ -2,7 +2,7 @@
  *
  * Runs during board discovery, before header::start() and wifi::probe(). Probes
  * the AXP228 on the RP1 GPIO0/1 bit-banged bus, enables the panel/audio/Wi-Fi
- * rails, reserves the internal carrier GPIOs and caches battery telemetry.
+ * rails, reserves the internal carrier GPIOs and reads battery telemetry.
  * On probe failure the GPIOs are restored and the board continues as a normal
  * CM5.
  */
@@ -40,7 +40,6 @@ struct State {
     MmioRegion pads;
     IOLock *lock = nullptr;
     SavedPins saved;
-    BatterySnapshot battery{};
 };
 State g{};
 char g_log[4096]{};
@@ -184,13 +183,6 @@ bool enableRails() noexcept {
     if (!updateReg(axp228::kRegPwrOutCtrl2, axp228::kOut2Uconsole, axp228::kOut2Uconsole)) return false;
     if (!updateReg(axp228::kRegPwrOutCtrl3, axp228::out3::kAldo3, 0u)) return false;
     return true;
-}
-
-void batteryWorker(void *) noexcept {
-    for (;;) {
-        kpi_IOSleep(500u);
-        (void)refresh_battery();
-    }
 }
 
 void enablePek() noexcept {
@@ -355,12 +347,12 @@ bool init() noexcept {
         line[pos] = 0;
         debug_log(line);
     }
-    (void)refresh_battery();
-    (void)kpi_IOCreateThread(batteryWorker, nullptr);
+    // Battery voltage and current conversion. The charger registers stay as they are.
+    (void)updateReg(axp228::kRegAdcEn1, axp228::kAdcEn1Battery, axp228::kAdcEn1Battery);
     return true;
 }
 
-bool refresh_battery() noexcept {
+bool read_battery(BatterySnapshot &out) noexcept {
     if (!g.present) return false;
     uint8_t input = 0u, op = 0u, fg = 0u;
     uint8_t vh = 0u, vl = 0u, ch = 0u, cl = 0u, dh = 0u, dl = 0u;
@@ -383,13 +375,7 @@ bool refresh_battery() noexcept {
     s.percent = status.percent;
     s.voltage_uv = axp228::batteryVoltageUv(vh, vl);
     s.current_ua = status.charging ? axp228::currentUa(ch, cl) : axp228::currentUa(dh, dl);
-    g.battery = s;
-    return true;
-}
-
-bool battery(BatterySnapshot &out) noexcept {
-    if (!g.battery.valid) return false;
-    out = g.battery;
+    out = s;
     return true;
 }
 

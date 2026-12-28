@@ -92,6 +92,9 @@ inline constexpr uint8_t kChrgCtrl1Enable = 1u << 7;
 inline constexpr uint8_t kChrgCtrl1TargetMask = 3u << 5;
 inline constexpr uint8_t kChrgCtrl1CurrentMask = 0x0fu;
 
+/* ADC_EN1: battery voltage (7) and battery current (6). */
+inline constexpr uint8_t kAdcEn1Battery = 3u << 6;
+
 inline constexpr uint8_t kFgValid = 1u << 7;
 inline constexpr uint8_t kFgPercentMask = 0x7fu;
 
@@ -371,7 +374,7 @@ inline constexpr uint32_t batteryVoltageUv(uint8_t high, uint8_t low) noexcept {
 }
 
 inline constexpr uint32_t currentUa(uint8_t high, uint8_t low) noexcept {
-    return static_cast<uint32_t>(adc12(high, low)) * 500u; /* 0.5 mA/LSB */
+    return static_cast<uint32_t>(adc12(high, low)) * 1000u; /* 1 mA/LSB: axp22x_adc_scale() in Linux; the AXP20x is 0.5 */
 }
 
 struct PekEdges {

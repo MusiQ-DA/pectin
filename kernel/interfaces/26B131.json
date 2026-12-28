@@ -23,6 +23,13 @@
       "count": 311,
       "constant": "kVtableSlotsAppleSMC"
     },
+    "__ZTV32AppleCallbackPowerSourceProvider": {
+      "count": 273,
+      "constant": "kVtableSlotsAppleCallbackPowerSourceProvider",
+      "methods": {
+        "kSlotPowerProviderOpen": [272, "___cxa_pure_virtual"]
+      }
+    },
     "__ZTV19AppleUSBAudioEngine": {
       "count": 435,
       "methods": {

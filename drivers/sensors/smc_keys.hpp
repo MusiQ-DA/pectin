@@ -14,20 +14,7 @@ constexpr uint32_t fourcc(char a, char b, char c, char d) noexcept {
 inline constexpr uint32_t kTypeFlt  = fourcc('f', 'l', 't', ' ');
 inline constexpr uint32_t kTypeSp78 = fourcc('s', 'p', '7', '8');
 inline constexpr uint32_t kTypeUi32 = fourcc('u', 'i', '3', '2');
-inline constexpr uint32_t kTypeUi16 = fourcc('u', 'i', '1', '6');
 inline constexpr uint32_t kTypeUi8  = fourcc('u', 'i', '8', ' ');
-
-/* Battery telemetry cached by the uConsole AXP228 driver (pure POD so this
- * header stays host-testable without kernel dependencies). */
-struct BatteryTelemetry {
-    bool present = false;
-    bool ac_present = false;
-    bool charging = false;
-    bool fg_valid = false;
-    uint8_t percent = 0u;
-    uint32_t voltage_uv = 0u;
-    uint32_t current_ua = 0u;
-};
 
 enum class KeyKind : uint8_t {
     KeyCount,
@@ -40,12 +27,6 @@ enum class KeyKind : uint8_t {
     FanActualRpm,
     FanTargetRpm,
     FanMode,
-    BatteryAc,
-    BatteryVoltage,
-    BatteryCurrent,
-    BatteryFullCapacity,
-    BatteryRemainingCapacity,
-    BatteryStatus,
 };
 
 struct KeyDef {
@@ -55,7 +36,6 @@ struct KeyDef {
     KeyKind kind;
     bool require_nvme;
     bool require_fan;
-    bool require_battery = false;
 };
 
 inline constexpr KeyDef kAllKeys[] = {
@@ -72,69 +52,42 @@ inline constexpr KeyDef kAllKeys[] = {
     {fourcc('F', '0', 'A', 'c'), kTypeFlt,  4u,  KeyKind::FanActualRpm, false, true},
     {fourcc('F', '0', 'T', 'g'), kTypeFlt,  4u,  KeyKind::FanTargetRpm, false, true},
     {fourcc('F', '0', 'm', 'd'), kTypeUi8,  1u,  KeyKind::FanMode,      false, true},
-    // Standard AppleSmartBattery SMC keys, exposed only when AXP228 battery telemetry exists.
-    {fourcc('B', '0', 'A', 'C'), kTypeUi8,  1u,  KeyKind::BatteryAc,                false, false, true},
-    {fourcc('B', '0', 'A', 'V'), kTypeUi16, 2u,  KeyKind::BatteryVoltage,           false, false, true},
-    {fourcc('B', '0', 'C', 'C'), kTypeUi16, 2u,  KeyKind::BatteryCurrent,           false, false, true},
-    {fourcc('B', '0', 'F', 'C'), kTypeUi16, 2u,  KeyKind::BatteryFullCapacity,      false, false, true},
-    {fourcc('B', '0', 'R', 'M'), kTypeUi16, 2u,  KeyKind::BatteryRemainingCapacity, false, false, true},
-    {fourcc('B', '0', 'S', 't'), kTypeUi16, 2u,  KeyKind::BatteryStatus,            false, false, true},
 };
 
-inline bool key_active(const KeyDef &k, bool has_nvme, const fan::Telemetry &ft,
-                       const BatteryTelemetry &bat) noexcept {
+
+inline bool key_active(const KeyDef &k, bool has_nvme, const fan::Telemetry &ft) noexcept {
     if (k.require_nvme && !has_nvme) return false;
     if (k.require_fan && !ft.active) return false;
-    if (k.require_battery && !bat.present) return false;
     if (k.kind == KeyKind::FanActualRpm) return ft.measured;
     if (k.kind == KeyKind::FanTargetRpm) return ft.controllable || ft.manual;
     if (k.kind == KeyKind::FanMode) return ft.automatic;
     return true;
 }
 
-inline bool key_active(const KeyDef &k, bool has_nvme, const fan::Telemetry &ft) noexcept {
-    return key_active(k, has_nvme, ft, BatteryTelemetry{});
-}
-
-inline uint32_t active_key_count(bool has_nvme, const fan::Telemetry &ft,
-                                 const BatteryTelemetry &bat) noexcept {
+inline uint32_t active_key_count(bool has_nvme, const fan::Telemetry &ft) noexcept {
     uint32_t n = 0u;
     for (const auto &k : kAllKeys) {
-        if (key_active(k, has_nvme, ft, bat)) ++n;
+        if (key_active(k, has_nvme, ft)) ++n;
     }
     return n;
 }
 
-inline uint32_t active_key_count(bool has_nvme, const fan::Telemetry &ft) noexcept {
-    return active_key_count(has_nvme, ft, BatteryTelemetry{});
-}
-
-inline const KeyDef *find_key_by_index(uint32_t index, bool has_nvme, const fan::Telemetry &ft,
-                                       const BatteryTelemetry &bat) noexcept {
+inline const KeyDef *find_key_by_index(uint32_t index, bool has_nvme, const fan::Telemetry &ft) noexcept {
     uint32_t cur = 0u;
     for (const auto &k : kAllKeys) {
-        if (!key_active(k, has_nvme, ft, bat)) continue;
+        if (!key_active(k, has_nvme, ft)) continue;
         if (cur == index) return &k;
         ++cur;
     }
     return nullptr;
 }
 
-inline const KeyDef *find_key_by_index(uint32_t index, bool has_nvme, const fan::Telemetry &ft) noexcept {
-    return find_key_by_index(index, has_nvme, ft, BatteryTelemetry{});
-}
-
-inline const KeyDef *find_key_by_code(uint32_t code, bool has_nvme, const fan::Telemetry &ft,
-                                      const BatteryTelemetry &bat) noexcept {
+inline const KeyDef *find_key_by_code(uint32_t code, bool has_nvme, const fan::Telemetry &ft) noexcept {
     for (const auto &k : kAllKeys) {
-        if (!key_active(k, has_nvme, ft, bat)) continue;
+        if (!key_active(k, has_nvme, ft)) continue;
         if (k.key == code) return &k;
     }
     return nullptr;
-}
-
-inline const KeyDef *find_key_by_code(uint32_t code, bool has_nvme, const fan::Telemetry &ft) noexcept {
-    return find_key_by_code(code, has_nvme, ft, BatteryTelemetry{});
 }
 
 // Observed on Mac17,7. Only advertise writable attributes for real controls.

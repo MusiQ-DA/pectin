@@ -98,6 +98,12 @@ bool aes::register_service() noexcept { return record("aes"); }
 bool mbox::init() noexcept { return record("mailbox"); }
 void sysinfo::publish() noexcept { record("board"); }
 void nvstore::init() noexcept { record("store"); }
+// Boards other than the uConsole: probed, never present.
+bool uconsole::init() noexcept { record("uconsole"); return false; }
+void uconsole::debug_flush() noexcept {}
+void uconsole::signal_stage(uint32_t) noexcept {}
+bool sdhci::is_online() noexcept { return true; }
+uint32_t sdhci::diag_code() noexcept { return 0u; }
 bool led::start() noexcept { return record("led"); }
 bool rtc::register_rtc() noexcept { return record("rtc"); }
 bool nvram::register_controller() noexcept { return record("nvram"); }
@@ -140,6 +146,8 @@ void bootdev::publish_boot_uuid(uint64_t id) noexcept {
 }
 bool pwrbtn::start() noexcept { return record("button"); }
 bool smc::start() noexcept { return record("smc"); }
+void battery::start() noexcept { record("battery"); }
+void dwc2_host::init() noexcept { record("usb"); }
 void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
 bool cam::init() noexcept { return record("camera"); }
@@ -152,7 +160,7 @@ int main(int argc, char **argv) {
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
     if (scenario == "normal" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
-                                 "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
+                                 "board", "store", "led", "rtc", "nvram", "uconsole", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif
@@ -169,9 +177,11 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "button", "smc", "release sd", "audio", "camera"});
+    expect({"lookup", "media", "verify", "uuid", "button", "smc", "battery", "release sd", "audio",
+            "camera", "usb"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "button", "smc", "release sd", "audio", "camera"});
+    expect({"lookup", "button", "smc", "battery", "release sd", "audio",
+            "camera", "usb"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
     expect({"lookup", "release sd"});

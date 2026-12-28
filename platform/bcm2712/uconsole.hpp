@@ -87,13 +87,12 @@ struct BatterySnapshot {
     bool fg_valid = false;
     uint8_t percent = 0u;
     uint32_t voltage_uv = 0u;
-    uint32_t current_ua = 0u;
+    uint32_t current_ua = 0u; /* charge current while charging, discharge current otherwise */
 };
 
-/* Cached snapshot from the last refresh (no I2C in the caller). */
-bool battery(BatterySnapshot &out) noexcept;
-/* Read the AXP228 status/ADC registers and update the cached snapshot. */
-bool refresh_battery() noexcept;
+/* Read the AXP228 status, fuel gauge and ADC registers over I2C. Thread context
+ * only; the battery worker is the one caller. */
+bool read_battery(BatterySnapshot &out) noexcept;
 
 /* Acknowledge and decode the AXP228 PEK edge latches. */
 bool read_pek(bool &press, bool &release) noexcept;

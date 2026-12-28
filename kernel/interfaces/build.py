@@ -81,6 +81,7 @@ SOURCES = [
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
     "smc_pi5.cpp",
+    "battery_uconsole.cpp",
     "boot_device.cpp",
     "header.cpp",
     "uconsole.cpp",
@@ -362,6 +363,7 @@ def main() -> None:
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
+        "battery_uconsole.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp",
     }
     size_opt_sources = {

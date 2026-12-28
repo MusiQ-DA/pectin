@@ -3,6 +3,7 @@
 //   - DSI timing/clock/D-PHY/DMA calculations
 //   - cwu50 panel variant/init tables
 //   - OCP8178 backlight framing
+//   - battery reports for the macOS power source
 //   - uConsole pin reservations
 
 #include <cassert>
@@ -13,6 +14,7 @@
 #include "uconsole.hpp"
 #include "axp228_regs.hpp"
 #include "backlight_ocp8178.hpp"
+#include "battery_uconsole.hpp"
 #include "dsi_rp1_regs.hpp"
 #include "panel_cwu50.hpp"
 
@@ -231,7 +233,7 @@ void test_axp_decode() {
 
     assert(axp228::adc12(0xea, 0x01) == 0xea1);
     assert(axp228::batteryVoltageUv(0xea, 0x01) == 0xea1u * 1100u);
-    assert(axp228::currentUa(0x86, 0x0a) == 0x86au * 500u);
+    assert(axp228::currentUa(0x86, 0x0a) == 0x86au * 1000u);
 
     const auto pek = axp228::decodePek(axp228::kIrqPekShort, axp228::kIrqPekFalling | axp228::kIrqPekRising);
     assert(pek.press && pek.release && pek.short_press && !pek.long_press);
@@ -387,6 +389,69 @@ void test_pins() {
     assert(uconsole::kBacklightMaxLevel == 9u && uconsole::kBacklightDefaultLevel == 5u);
 }
 
+uconsole::BatterySnapshot snapshot(bool ac, bool charging, uint8_t percent, uint32_t ua) {
+    uconsole::BatterySnapshot s{};
+    s.valid = s.battery_present = s.fg_valid = true;
+    s.ac_present = s.ac_available = ac;
+    s.charging = charging;
+    s.percent = percent;
+    s.voltage_uv = 4119500u;
+    s.current_ua = ua;
+    return s;
+}
+
+void test_battery_report() {
+    battery::Report r{};
+    // Charging: current flows into the battery.
+    assert(battery::make_report(snapshot(true, true, 87u, 1077000u), r));
+    assert(r.installed && r.external && r.charging && !r.full && r.percent == 87u);
+    assert(r.has_electrical && r.voltage_mv == 4119u && r.amperage_ma == 1077);
+    // Still charging at 100 % is not "charged".
+    assert(battery::make_report(snapshot(true, true, 100u, 1077000u), r));
+    assert(r.charging && !r.full);
+    // Discharging: negative current.
+    assert(battery::make_report(snapshot(false, false, 42u, 900000u), r));
+    assert(r.installed && !r.external && !r.charging && !r.full && r.amperage_ma == -900);
+    // Full on external power, and on battery at 100 %.
+    assert(battery::make_report(snapshot(true, false, 100u, 0u), r));
+    assert(r.full && r.external && r.amperage_ma == 0);
+    assert(battery::make_report(snapshot(false, false, 100u, 500000u), r));
+    assert(!r.full);
+    // On external power but held below 100 %.
+    assert(battery::make_report(snapshot(true, false, 95u, 0u), r));
+    assert(r.external && !r.charging && !r.full);
+    // Charging implies an input even if the AC bit is clear.
+    assert(battery::make_report(snapshot(false, true, 50u, 1000u), r) && r.external);
+    // Percent bounds.
+    assert(battery::make_report(snapshot(false, false, 0u, 0u), r) && r.percent == 0u);
+    assert(battery::make_report(snapshot(false, false, 127u, 0u), r) && r.percent == 100u);
+
+    // Absent battery: nothing but the external state.
+    auto s = snapshot(true, false, 55u, 1000u);
+    s.battery_present = false;
+    assert(battery::make_report(s, r));
+    assert(!r.installed && r.external && !r.charging && !r.full && !r.has_electrical && r.percent == 0u);
+    // No valid fuel gauge or failed read: no report, never 0 %.
+    s = snapshot(false, false, 0u, 1000u);
+    s.fg_valid = false;
+    assert(!battery::make_report(s, r) && !r.installed);
+    s = snapshot(false, false, 50u, 0u);
+    s.valid = false;
+    assert(!battery::make_report(s, r));
+    // An ADC that has not converted yields no electrical values.
+    s = snapshot(false, false, 50u, 0u);
+    s.voltage_uv = 0u;
+    assert(battery::make_report(s, r) && r.installed && !r.has_electrical);
+
+    // Jitter is not a state change; percent and charge state are.
+    battery::Report a{}, b{};
+    assert(battery::make_report(snapshot(false, false, 50u, 900000u), a));
+    assert(battery::make_report(snapshot(false, false, 50u, 950000u), b));
+    assert(!battery::state_changed(a, b));
+    assert(battery::make_report(snapshot(false, false, 49u, 900000u), b) && battery::state_changed(a, b));
+    assert(battery::make_report(snapshot(true, false, 50u, 0u), b) && battery::state_changed(a, b));
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +460,7 @@ int main() {
     test_dsi_math();
     test_panel();
     test_backlight();
+    test_battery_report();
     test_pins();
     std::printf("uconsole host tests: OK\n");
     return 0;
