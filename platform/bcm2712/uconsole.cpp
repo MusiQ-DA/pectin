@@ -320,7 +320,7 @@ bool init() noexcept {
 
     g.present = true;
     g.chip_id = chip;
-    klog("[pectin:uconsole] AXP228 detected (chip id 0x%02x); reserving GPIOs 0-3,8-11\n", chip);
+    klog("[pectin:uconsole] AXP228 detected (chip id 0x%02x); reserving GPIOs 0-3,8-13\n", chip);
     debug_log("uconsole: AXP probe ok");
     // AXP IRQ on GPIO2: plain GPIO input with pull-up, no output driver.
     configurePin(kIrqPin);
@@ -403,18 +403,6 @@ bool read_pek(bool &press, bool &release) noexcept {
     press = edges.press;
     release = edges.release;
     return true;
-}
-
-void enable_speaker() noexcept {
-    if (!g.present) return;
-    const uint32_t bit = kRioBit(kPaEnablePin);
-    g.rio.wr32(kRioSetAlias + kRioOut, bit);
-    g.rio.wr32(kRioSetAlias + kRioOe, bit);
-    const uint32_t pad = g.pads.rd32(kPadOff(kPaEnablePin));
-    g.pads.wr32(kPadOff(kPaEnablePin), pad & ~kPadOutDisable);
-    const uint32_t ctrl = g.control.rd32(kGpioCtrlOff(kPaEnablePin));
-    g.control.wr32(kGpioCtrlOff(kPaEnablePin), (ctrl & 0xfe0u) | kCtrlFuncselGpio);
-    platform::dsb_sy();
 }
 
 bool power_off() noexcept {

@@ -1035,7 +1035,6 @@ IOReturn add_pipe(AppleUSBHostController *self, const uint8_t *endpoint, const v
         out = pipe;
         if (stream) {
             stream->pipe = &p;
-            if (!in) uconsole::enable_speaker();
             if (!g->reporting) g->reporting = kpi_IOCreateThread(report_streams, nullptr) != nullptr;
         }
         return kIOReturnSuccess;
