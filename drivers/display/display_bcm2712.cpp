@@ -2759,7 +2759,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     mem_zero(&d.edid_mode, sizeof(d.edid_mode));
 
     // Clear the framebuffer before the DSI DMA starts scanning it.
-    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) g_uconsole_fb.as<uint32_t>()[i] = 0xff101010u;
+    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) g_uconsole_fb.as<uint32_t>()[i] = 0xffffffffu;
     cpu_cache_clean_inv(g_uconsole_fb.as<uint8_t>(), frame_bytes);
     platform::dsb_sy();
     uconsole_display::debug_blink(1u);

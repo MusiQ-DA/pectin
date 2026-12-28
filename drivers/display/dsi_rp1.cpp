@@ -242,9 +242,11 @@ bool panelInit() noexcept {
         klog("[pectin:uconsole] panel DCS id %02x %02x %02x -> %s panel\n", id[0], id[1], id[2],
              panel_cwu50::variantFromId(id[0]) == panel_cwu50::Variant::new_panel ? "new" : "old");
         variant = panel_cwu50::variantFromId(id[0]);
+        uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "dsi: panel new" : "dsi: panel old");
     } else {
         klog("[pectin:uconsole] panel DCS id read failed; keeping %s panel\n",
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
+        uconsole::debug_log("dsi: panel id read failed");
     }
 
     size_t count = 0u;
@@ -349,11 +351,13 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
     g.dma.wr32(dsi::kDmaQos, d.qos);
     g.dma.wr32(dsi::kDmaIrqFlags, 0xffffffffu);
     g.dma.wr32(dsi::kDmaIrqEn, d.irq_en);
-    g.dma.wr32(dsi::kDmaControl, d.control);
     const uint64_t addr = platform::phys_to_rp1_dma(phys);
     g.dma.wr32(dsi::kDmaStride, stride);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
+    platform::dsb_sy();
+    /* Arm/start the scanout only after all timing and address registers are set. */
+    g.dma.wr32(dsi::kDmaControl, d.control);
     platform::dsb_sy();
     return true;
 }
@@ -407,7 +411,7 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.host.wr32(dsi::kDsiCmdModeCfg, 0u);
     g.host.wr32(dsi::kDsiModeCfg, 0u);
     dmaStart(fb_phys, stride_bytes);
-    applyBacklight(uconsole::kBacklightDefaultLevel);
+    applyBacklight(uconsole::kBacklightMaxLevel);
     g.ready = true;
     uconsole::debug_log("dsi: dma ok");
     klog("[pectin:uconsole] DSI panel online: %ux%u stride=%u fb=0x%llx, backlight=%u\n",
