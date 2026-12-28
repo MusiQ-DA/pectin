@@ -66,7 +66,8 @@ void configureOutputPin(uint32_t pin, bool initial_high) noexcept {
     setPinLevel(pin, initial_high);
     const uint32_t pad = g.pads.rd32(uconsole::kPadOff(pin));
     g.pads.wr32(uconsole::kPadOff(pin),
-                (pad & ~(uconsole::kPadPullUpEnable | uconsole::kPadPullDownEnable)) | uconsole::kPadDrive4mA);
+                (pad & ~(uconsole::kPadOutDisable | uconsole::kPadPullUpEnable |
+                         uconsole::kPadPullDownEnable)) | uconsole::kPadDrive4mA);
     const uint32_t ctrl = g.control.rd32(uconsole::kGpioCtrlOff(pin));
     g.control.wr32(uconsole::kGpioCtrlOff(pin),
                    (ctrl & 0xfe0u) | uconsole::kCtrlFuncselGpio | uconsole::kCtrlIrqReset);
