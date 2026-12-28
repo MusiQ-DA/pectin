@@ -202,6 +202,13 @@ inline constexpr uint32_t refreshMilliHz(const PanelTiming &t) noexcept {
     return total ? static_cast<uint32_t>((static_cast<uint64_t>(t.pclk_hz) * 1000u) / total) : 0u;
 }
 
+/* The same frame as seen by macOS when the picture is turned on its way to the
+ * panel: rows are the panel's columns. Clock and refresh rate do not change. */
+inline constexpr PanelTiming turnedTiming(const PanelTiming &t) noexcept {
+    return {t.height, t.width, t.vsync_start, t.vsync_end, t.vtotal,
+            t.hsync_start, t.hsync_end, t.htotal, t.pclk_hz};
+}
+
 /* DSI byte clock from pixel clock, bpp and lane count. */
 inline constexpr uint32_t byteClockHz(uint32_t pclk_hz, uint32_t bpp = kDsiBpp,
                                       uint32_t lanes = kDsiLanes) noexcept {
