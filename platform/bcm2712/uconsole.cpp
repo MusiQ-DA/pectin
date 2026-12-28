@@ -17,6 +17,7 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 #include "sdhci_bcm2712.hpp"
+#include "dsi_rp1.hpp"
 
 namespace pectin::uconsole {
 namespace {
@@ -207,6 +208,11 @@ void debug_flush() noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }
 
+void signal_stage(uint32_t blinks) noexcept {
+    if (!g.present) return;
+    uconsole_display::debug_blink(blinks);
+}
+
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {
@@ -266,6 +272,8 @@ bool init() noexcept {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
         debug_log("uconsole: rails ok");
     }
+    /* Visible bring-up signal: two backlight blinks mean the kernel reached uConsole init. */
+    signal_stage(2u);
     (void)refresh_battery();
     (void)kpi_IOCreateThread(batteryWorker, nullptr);
     return true;
