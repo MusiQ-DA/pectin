@@ -51,7 +51,6 @@ bool provider_open(void *, void *client, Callback callback, uint32_t) noexcept {
     if (!client || !callback || __atomic_load_n(&g.callback, __ATOMIC_ACQUIRE)) return false;
     g.client = client;
     __atomic_store_n(&g.callback, callback, __ATOMIC_RELEASE);
-    uconsole::debug_event("batt open", 1u, 0u);
     return true;
 }
 
@@ -139,9 +138,6 @@ void worker(void *) noexcept {
         if (!g.service) {
             /* A uConsole without cells is a desktop: leave it without a power source. */
             if (!report.installed) continue;
-            uconsole::debug_event("batt", (static_cast<uint32_t>(report.percent) << 8) |
-                                              (report.external ? 2u : 0u) | (report.charging ? 1u : 0u),
-                                  report.voltage_mv);
             if (!publish_provider()) {
                 klog("[pectin:battery] power source not published\n");
                 return;

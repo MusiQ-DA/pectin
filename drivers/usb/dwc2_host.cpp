@@ -214,13 +214,6 @@ struct Stream {
     bool moved;               /* a frame of the first request succeeded */
 };
 
-/* For the bring-up trace, which a separate thread writes: the log goes to the SD
- * card, and the worker must not wait for that. */
-struct Seen {
-    uint32_t endpoint, first, error;
-    uint32_t good, bad;
-};
-
 struct Moment {
     uint64_t microframe, time; /* time is when the microframe began */
 };
@@ -248,8 +241,6 @@ struct State {
     Pipe *owner[kChannels];
     uint32_t reserved;        /* channels that belong to streams */
     Stream streams[dwc2::kStreams];
-    Seen seen[2];             /* OUT, IN */
-    bool reporting;
     dwc2::FrameClock clock;   /* under spin */
     Finished finished[kPipes * kQueue];
     uint32_t finished_head, finished_count;
@@ -279,8 +270,6 @@ public:
 
 void trace(const char *label, uint32_t a, uint32_t b) noexcept {
     klog("[pectin:usb] %s 0x%x 0x%x\n", label, a, b);
-    uconsole::debug_event(label, a, b);
-    uconsole::debug_flush();
 }
 
 /* Methods of Apple's request class. */
@@ -611,13 +600,6 @@ void settle_frame(Stream &s, uint64_t frame, const dwc2::FrameResult &result, co
     uint64_t ago = 0u;
     if (now.microframe > over) kpi_nanoseconds_to_absolutetime((now.microframe - over) * 125000u, &ago);
 
-    Seen &seen = g->seen[p.in];
-    seen.endpoint = (static_cast<uint32_t>(p.target.address) << 8) | (p.in ? 0x80u : 0u) | p.target.endpoint;
-    if (status == kIOReturnSuccess) {
-        if (!seen.good++) seen.first = (static_cast<uint32_t>(result.parts) << 16) | bytes;
-    } else if (!seen.bad++) {
-        seen.error = (static_cast<uint32_t>(result.status) << 24) | (result.why & 0xffffffu);
-    }
     report(s, status, bytes, now.time - ago);
 }
 
@@ -748,36 +730,6 @@ void run_streams() noexcept {
         harvest(s, now);
         feed(s, now);
     }
-}
-
-/* Two lines per direction and the first error, then a total. */
-void report_streams(void *) noexcept {
-    bool first[2] = {}, error = false;
-    for (unsigned i = 0u; i < 1200u; ++i) {
-        kpi_IOSleep(500u);
-        uint32_t good = 0u, bad = 0u;
-        for (unsigned in = 0u; in < 2u; ++in) {
-            Seen seen;
-            {
-                platform::ScopedIoLock held(g->lock);
-                seen = g->seen[in];
-            }
-            good += seen.good;
-            bad += seen.bad;
-            if (seen.good && !first[in]) {
-                first[in] = true;
-                trace("usb: isoc first", seen.endpoint, seen.first);
-            }
-            if (seen.bad && !error) {
-                error = true;
-                trace("usb: isoc error", seen.endpoint, seen.error);
-            }
-        }
-        if (good + bad >= 5000u) return trace("usb: isoc frames ok, bad", good, bad);
-    }
-    /* Nothing much was played. The next pipe starts another watch. */
-    platform::ScopedIoLock held(g->lock);
-    g->reporting = false;
 }
 
 /* Claims a host channel, the highest free one. The caller holds no lock. */
@@ -1036,7 +988,6 @@ IOReturn add_pipe(AppleUSBHostController *self, const uint8_t *endpoint, const v
         out = pipe;
         if (stream) {
             stream->pipe = &p;
-            if (!g->reporting) g->reporting = kpi_IOCreateThread(report_streams, nullptr) != nullptr;
         }
         return kIOReturnSuccess;
     }
@@ -1431,7 +1382,7 @@ void stay_awake() noexcept {
     auto *root = kpi_IOService_getPMRootDomain();
     const uint64_t id = root ? kpi_IOPMrootDomain_createPMAssertion(root, kCpuAssertion, kLevelOn, nullptr,
                                                                     "org.pectin.uconsole") : 0u;
-    uconsole::debug_event("sleep: held off", id != 0u, 0u);
+    trace("sleep: held off", id != 0u, 0u);
 }
 
 void start(void *) noexcept {

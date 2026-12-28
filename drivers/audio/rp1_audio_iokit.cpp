@@ -71,8 +71,6 @@ void sleep_us(uint32_t us) noexcept {
 
 void trace(const char *label, uint32_t a, uint32_t b) noexcept {
     klog("[pectin:audio] %s %x %x\n", label, a, b);
-    uconsole::debug_event(label, a, b);
-    uconsole::debug_flush();
 }
 
 /* The caller has interrupts disabled. */

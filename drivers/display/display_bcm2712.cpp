@@ -412,15 +412,6 @@ constexpr uint8_t kBootLogo[] = {
 };
 #pragma clang diagnostic pop
 
-/* Bring-up trace: the scanout and link state behind a few presented frames. */
-void trace_uconsole_flip(uint32_t idx) noexcept {
-    static uint32_t flips = 0u;
-    const uint32_t n = ++flips;
-    if (n != 1u && n != 30u && n != 300u) return;
-    uconsole::debug_event("flip", n, idx);
-    uconsole_display::trace_state();
-}
-
 void compose_locked(bool pointer_image) noexcept {
     g_composer.requests.add(pointer_image);
     kpi_thread_wakeup_prim(&g_composer.requests, false, kThreadAwakened);
@@ -1895,7 +1886,6 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
             if (!blank) commit_planes_locked(d);
             kpi_IOLockUnlock(d.fb_lock);
         }
-        uconsole::debug_event("blank", blank ? 1u : 0u, 0u);
         brightness::set_blanked(blank);
         return true;
     }
@@ -3050,13 +3040,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
 [[gnu::cold, clang::minsize]] bool register_uconsole_display() noexcept {
     if (g_boot_fb) return true;
     constexpr uint32_t frame_bytes = kPanelStride * kPanelSize.height;
-    uconsole::debug_log("display: register enter");
     if (!g_uconsole_fb.valid() && !g_uconsole_fb.alloc(frame_bytes, 65536u)) {
         klog("[pectin:uconsole] display framebuffer allocation failed (%u bytes)\n", frame_bytes);
-        uconsole::debug_log("display: fb alloc failed");
         return false;
     }
-    uconsole::debug_log("display: fb ok");
     auto &d = g_primary;
     mem_zero(&d, sizeof(d));
     d.fb = {g_uconsole_fb.phys, kDesktopSize.width, kDesktopSize.height, kDesktopStride, frame_bytes, 0u};
@@ -3086,7 +3073,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     const auto draw_logo = [&](writeback::Size size, uint32_t stride) noexcept {
         const bool drawn = boot_logo::draw(kBootLogo, sizeof(kBootLogo), reinterpret_cast<uint32_t *>(d.fb_pixels),
                                            size.width, size.height, stride / 4u);
-        if (!drawn) uconsole::debug_log("display: logo failed");
+        if (!drawn) klog("[pectin:uconsole] boot logo not drawn\n");
         cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
         platform::dsb_sy();
     };
@@ -3122,10 +3109,8 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     const uint64_t shown = turned ? g_composer.buffers[g_composer.outputs.front()].phys : g_uconsole_fb.phys;
     if (!uconsole_display::init(shown, kPanelStride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");
-        uconsole::debug_log("display: dsi init failed");
         return false;
     }
-    uconsole::debug_log("display: dsi init ok");
     if (turned) kpi_IOCreateThread(compose_thread, nullptr);
 
     IOService *resources = kpi_IOService_getResourceService();
@@ -3171,7 +3156,6 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     }
     klog("[pectin:uconsole] display backend registered: %ux%u mfb=%u\n",
          timing.width, timing.height, d.mfb_instance ? 1u : 0u);
-    uconsole::debug_log(d.mfb_instance ? "display: mfb ok" : "display: mfb failed");
     if (turned) {
         platform::ScopedIoLock held(d.fb_lock);
         commit_planes_locked(d);
@@ -3683,7 +3667,6 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     if (uconsole::present() && !g_composer.active) {
         const uint64_t pa = scan_phys(d, idx);
         d.scan_layout = layout;
-        trace_uconsole_flip(idx);
         (void)uconsole_display::present(pa, d.fb.stride);
         d.scan_front = idx;
         d.scan_address = pa;
@@ -4208,8 +4191,6 @@ IOReturn present_surface(DisplayState &d, task_t task, uint32_t sid, bool again 
             // A failed hardware copy must not flip or recycle its destination.
             d.present_failed = blit == CopyResult::Fault;
             if (d.present_failed) d.conversions.failed();
-            if (uconsole::present() && d.rejected_presents < 4u)
-                uconsole::debug_event("reject", static_cast<uint32_t>(blit), sid);
             if (d.present_failed || d.rejected_presents++ < 8u) {
                 klog("[pectin:dual-hdmi] HDMI%u display-id=%u surface %u blit result=%u\n",
                      d.port, d.mfb_display_id, sid, static_cast<uint32_t>(blit));

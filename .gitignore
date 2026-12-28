@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 .DS_Store
 .uconsole-facts/
+# Local session records and agent files. They can hold passwords and addresses.
+/pi-session-*.html
+/.claude/
+/test-uconsole/

@@ -94,7 +94,7 @@ IOReturn set_properties(void *, OSObject *properties) noexcept {
         first = !g.write_logged;
         g.write_logged = true;
     }
-    if (first) uconsole::debug_event("bright set", units, level);
+    if (first) klog("[pectin:uconsole] first brightness request %u -> level %u\n", units, level);
     return kIOReturnSuccess;
 }
 

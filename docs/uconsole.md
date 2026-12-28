@@ -216,7 +216,7 @@ Linux AXP20x drivers):
 | `0x28`–`0x2a` | ALDO1–3 voltage |
 | `0x15`–`0x1b` | DLDO1–4 / ELDO1–3 voltage |
 | `0x31` | battery V_OFF threshold |
-| `0x32` | `BIT(7)` power-off control; preserve all other bits (AXP221/223/228 share CHGLED auto-control here) |
+| `0x32` | `BIT(7)` power-off control, `BIT(3)` lets the charger drive the orange charge LED (set at startup, as in ClockworkPi's battery driver); preserve all other bits |
 | `0x33` | charge control 1: enable, target voltage, constant charge current |
 | `0x36` | PEK timing (startup/shutdown masks; leave firmware defaults) |
 | `0x40`–`0x45` | IRQ enable 1–6 |

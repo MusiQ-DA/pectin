@@ -34,7 +34,6 @@ struct State {
     MmioRegion pads;
     bool backlight_ready = false;
     uint8_t backlight_level = 0u;
-    platform::UncachedDmaRegion fb;
 };
 State g{};
 
@@ -52,18 +51,6 @@ bool waitFor(Ready &&ready, uint32_t tries, uint32_t delay_us) noexcept {
         delayUs(delay_us);
     }
     return ready();
-}
-
-void logHex(const char *label, uint32_t value) noexcept {
-    char line[48];
-    size_t pos = 0u;
-    while (label && label[pos] && pos + 1u < sizeof(line)) { line[pos] = label[pos]; ++pos; }
-    if (pos + 11u >= sizeof(line)) { line[sizeof(line)-1u] = 0; uconsole::debug_log(line); return; }
-    line[pos++] = '='; line[pos++] = '0'; line[pos++] = 'x';
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (int shift = 28; shift >= 0; shift -= 4) line[pos++] = kHex[(value >> shift) & 0xfu];
-    line[pos] = 0;
-    uconsole::debug_log(line);
 }
 
 void setPinLevel(uint32_t pin, bool high) noexcept {
@@ -177,12 +164,6 @@ void enableDpiClock() noexcept {
     g.clocks.wr32(dsi::kClkMipi1DpiCtrl,
                   (ctrl & ~(dsi::kClkCtrlAuxSrcMask | 0x1fu)) | 1u | dsi::kClkCtrlEnable);
     platform::dsb_sy();
-    logHex("clk: cfg", g.clocks.rd32(dsi::kClkMipi1CfgCtrl));
-    logHex("clk: dpi", g.clocks.rd32(dsi::kClkMipi1DpiCtrl));
-    logHex("clk: dpidiv", g.clocks.rd32(dsi::kClkMipi1DpiDivInt));
-    logHex("clk: dpifrac", g.clocks.rd32(dsi::kClkMipi1DpiDivFrac));
-    logHex("clk: cfgsel", g.clocks.rd32(dsi::kClkMipi1CfgSel));
-    logHex("clk: dpisel", g.clocks.rd32(dsi::kClkMipi1DpiSel));
 }
 
 void configureClocks() noexcept {
@@ -238,16 +219,6 @@ bool dcsRead(uint8_t cmd, uint8_t *buf, size_t len) noexcept {
     return i >= len;
 }
 
-void logPanelRead(const char *label, uint8_t reg) noexcept {
-    uint8_t value = 0u;
-    if (dcsRead(reg, &value, 1u)) {
-        logHex(label, value);
-    } else {
-        uconsole::debug_log(label);
-        uconsole::debug_log("  no reply");
-    }
-}
-
 /* Reset the panel and read its DCS ID while it is still asleep. */
 bool probePanel(panel_cwu50::Variant variant, uint8_t &id) noexcept {
     /* After a cold power-on the panel ignores the link until it has seen the
@@ -279,14 +250,13 @@ bool panelInit() noexcept {
     klog("[pectin:uconsole] panel ID pin %s -> assuming %s panel\n",
          pin_high ? "high" : "low",
          variant == panel_cwu50::Variant::old_panel ? "old" : "new");
-    uconsole::debug_log(pin_high ? "dsi: id pin high (old)" : "dsi: id pin low (new)");
 
     uint8_t id = 0u;
     const bool replied = probePanel(variant, id);
-    logHex("panel: id", replied ? id : 0xffffffffu);
     if (replied && panel_cwu50::variantFromId(id) == panel_cwu50::Variant::new_panel)
         variant = panel_cwu50::Variant::new_panel;
-    uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "panel: new table" : "panel: old table");
+    klog("[pectin:uconsole] panel ID 0x%x (%s) -> %s init table\n", id, replied ? "read" : "no reply",
+         variant == panel_cwu50::Variant::new_panel ? "new" : "old");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
@@ -298,7 +268,6 @@ bool panelInit() noexcept {
         if (!dcsWrite(seq[i].cmd, seq[i].data, seq[i].len == 2u)) {
             klog("[pectin:uconsole] panel init failed at entry %u (cmd 0x%02x)\n",
                  static_cast<unsigned>(i), seq[i].cmd);
-            uconsole::debug_log("dsi: panel init entry failed");
             return false;
         }
     }
@@ -306,9 +275,6 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
-    /* DCS power mode: the working panel reads 0x18 or 0x1c. */
-    logPanelRead("panel: pwr", 0x0au);
-    logHex("dsi: intst1", g.host.rd32(dsi::kDsiIntSt1));
     return true;
 }
 
@@ -368,7 +334,6 @@ bool hostInit() noexcept {
 
     if (!waitFor([]() noexcept { return (g.host.rd32(dsi::kDsiPhyStatus) & 1u) != 0u; }, 16384u, 10u)) {
         klog("[pectin:uconsole] DSI PLL lock timeout\n");
-        uconsole::debug_log("dsi: pll lock timeout");
     }
 
     g.host.wr32(dsi::kDsiLpclkCtrl, 1u);
@@ -382,7 +347,6 @@ bool hostInit() noexcept {
         }, 1024u, 10u)) {
         klog("[pectin:uconsole] DSI lane stop-state timeout (PHY_STATUS=0x%08x)\n",
              g.host.rd32(dsi::kDsiPhyStatus));
-        uconsole::debug_log("dsi: lane timeout");
         return false;
     }
     return true;
@@ -392,9 +356,7 @@ bool hostInit() noexcept {
 void prioritizeScanout() noexcept {
     MmioRegion root;
     if (!root.map(platform::kPcie2RcBase, 0x10000u)) return;
-    uconsole::debug_event("pcie: was", root.rd32(0x416cu), root.rd32(platform::kPcieMiscCtrl));
     platform::pcie::realtime_priority(root);
-    uconsole::debug_event("pcie: now", root.rd32(0x416cu), root.rd32(0x4168u));
 }
 
 bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
@@ -416,9 +378,6 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
     g.dma.wr32(dsi::kDmaControl, d.control);
     platform::dsb_sy();
     const uint64_t addr = platform::phys_to_rp1_dma(phys);
-    logHex("fb: phys", static_cast<uint32_t>(phys));
-    logHex("fb: dma", static_cast<uint32_t>(addr));
-    logHex("fb: dmahi", static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaStride, stride);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
@@ -443,28 +402,20 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     }
     if (!mapBlocks()) {
         klog("[pectin:uconsole] RP1 DSI/GPIO blocks unavailable\n");
-        uconsole::debug_log("dsi: map failed");
         return false;
     }
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
     setupOutputPins();
     configureClocks();
-    uconsole::debug_log("dsi: clocks ok");
     if (!hostInit()) {
         klog("[pectin:uconsole] DSI host init failed\n");
-        uconsole::debug_log("dsi: host init failed");
-        debug_blink(3u);
         return false;
     }
-    uconsole::debug_log("dsi: host init ok");
     if (!panelInit()) {
         klog("[pectin:uconsole] panel init failed\n");
-        uconsole::debug_log("dsi: panel init failed");
-        debug_blink(5u);
         return false;
     }
-    uconsole::debug_log("dsi: panel init ok");
 
     // Switch to video mode and start the DMA scanout.
     const uint32_t vid_mode = dsi::kDsiVidModeBurst |
@@ -475,18 +426,8 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.host.wr32(dsi::kDsiCmdModeCfg, 0u);
     g.host.wr32(dsi::kDsiModeCfg, 0u);
     dmaStart(fb_phys, stride_bytes);
-    logHex("dma: ctrl", g.dma.rd32(dsi::kDmaControl));
-    logHex("dma: status", g.dma.rd32(dsi::kDmaStatus));
-    logHex("dma: addrhi", g.dma.rd32(dsi::kDmaAddrHigh));
-    logHex("dma: addrlo", g.dma.rd32(dsi::kDmaAddrLow));
-    logHex("dsi: physt2", g.host.rd32(dsi::kDsiPhyStatus));
-    logHex("dsi: intst0", g.host.rd32(dsi::kDsiIntSt0));
-    logHex("dsi: intst1", g.host.rd32(dsi::kDsiIntSt1));
-    logHex("dsi: cmdst2", g.host.rd32(dsi::kDsiCmdPktStatus));
-    logHex("dma: irqflags", g.dma.rd32(dsi::kDmaIrqFlags));
     applyBacklight(uconsole::kBacklightMaxLevel);
     g.ready = true;
-    uconsole::debug_log("dsi: dma ok");
     klog("[pectin:uconsole] DSI panel online: %ux%u stride=%u fb=0x%llx, backlight=%u\n",
          panel_cwu50::kWidth, panel_cwu50::kHeight, stride_bytes,
          static_cast<unsigned long long>(fb_phys), uconsole::kBacklightDefaultLevel);
@@ -513,21 +454,8 @@ void set_backlight(uint32_t level) noexcept {
 
 uint32_t backlight_level() noexcept { return g.backlight_level; }
 
-void debug_blink(uint32_t count) noexcept {
-    if (!g.host.valid() && !mapBlocks()) return;
-    setupOutputPins();
-    for (uint32_t i = 0; i < count; ++i) {
-        applyBacklight(9u);
-        delayMs(250u);
-        applyBacklight(0u);
-        delayMs(200u);
-    }
-}
-
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     if (!g.ready) return false;
-    static bool logged = false;
-    if (!logged) { logged = true; uconsole::debug_log("dsi: present called"); }
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
     const uint64_t addr = platform::phys_to_rp1_dma(fb_phys);
@@ -542,18 +470,6 @@ bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     return true;
 }
 
-void trace_state() noexcept {
-    if (!g.ready) return;
-    uconsole::debug_event("  addr", g.dma.rd32(dsi::kDmaAddrHigh), g.dma.rd32(dsi::kDmaAddrLow));
-    uconsole::debug_event("  dma", g.dma.rd32(dsi::kDmaStatus), g.dma.rd32(dsi::kDmaIrqFlags));
-    /* Start over, so that the next report covers only the frames in between. */
-    g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqUnderflow | dsi::kDmaIrqAfifoEmpty | (1u << 5));
-    uconsole::debug_event("  panic", g.dma.rd32(dsi::kDmaPanics), g.dma.rd32(dsi::kDmaControl));
-    uconsole::debug_event("  int", g.host.rd32(dsi::kDsiIntSt0), g.host.rd32(dsi::kDsiIntSt1));
-    uconsole::debug_event("  mode", g.host.rd32(dsi::kDsiModeCfg), g.host.rd32(dsi::kDsiPhyStatus));
-    uconsole::debug_event("  pins", g.rio.rd32(uconsole::kRioOut), g.rio.rd32(uconsole::kRioOe));
-}
-
 bool wait_frame() noexcept {
     if (!g.ready) return false;
     for (uint32_t i = 0u; i < 25u; ++i) {
@@ -565,36 +481,6 @@ bool wait_frame() noexcept {
     }
     g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqFrameStart);
     return false;
-}
-
-bool bringup() noexcept {
-    const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
-    const uint32_t frame_bytes = stride * panel_cwu50::kHeight;
-    if (!g.fb.alloc(frame_bytes, 65536u)) {
-        klog("[pectin:uconsole] framebuffer allocation failed (%u bytes)\n", frame_bytes);
-        return false;
-    }
-    auto *pixels = g.fb.as<uint32_t>();
-    constexpr uint32_t bars[8] = {
-        0xffffffffu, // white
-        0xffffff00u, // yellow
-        0xff00ffffu, // cyan
-        0xff00ff00u, // green
-        0xffff00ffu, // magenta
-        0xffff0000u, // red
-        0xff0000ffu, // blue
-        0xff000000u, // black
-    };
-    for (uint32_t y = 0; y < panel_cwu50::kHeight; ++y) {
-        uint32_t *row = pixels + y * (stride / 4u);
-        for (uint32_t x = 0; x < panel_cwu50::kWidth; ++x) {
-            const uint32_t bar = (x * 8u) / panel_cwu50::kWidth;
-            row[x] = bars[bar < 8u ? bar : 7u];
-        }
-    }
-    cpu_cache_clean_inv(pixels, frame_bytes);
-    platform::dsb_sy();
-    return init(g.fb.phys, stride);
 }
 
 }  // namespace pectin::uconsole_display

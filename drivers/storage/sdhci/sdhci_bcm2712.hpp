@@ -11,10 +11,6 @@ bool raw_read(const storage::RawDiskRef &, uint64_t, uint32_t, void *) noexcept;
 bool raw_write(const storage::RawDiskRef &, uint64_t, uint32_t, const void *) noexcept;
 bool raw_sync_cache(const storage::RawDiskRef &) noexcept;
 
-/* Diagnostic log written to the unallocated gap before the backup GPT
- * (LBA total_blocks - 64). Only active for the startup SD card. */
-bool debug_write(const void *data, uint32_t bytes) noexcept;
-
 bool register_service() noexcept;
 bool is_online() noexcept;
 /* Called once IOFindBSDRoot has resolved the root device: publishes any boot-time data card

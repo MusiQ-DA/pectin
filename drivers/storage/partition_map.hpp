@@ -64,19 +64,4 @@ Partitions prefix(const uint8_t *data, unsigned sectors, Match root) noexcept {
     return result;
 }
 
-// True only if the whole table is in the snapshot and every partition ends before `lba`.
-// A disk without a table, or with one that cannot be read completely, is never free.
-inline bool free_from(const uint8_t *data, unsigned sectors, uint64_t lba) noexcept {
-    if (sectors < 3) return false;
-    const auto table = Table::parse(data + 512);
-    if (!table.count || table.start >= sectors ||
-        (sectors - table.start) * 512 / table.width < table.count) return false;
-    const uint8_t *entry = data + table.start * 512;
-    for (uint32_t i = 0; i < table.count; ++i, entry += table.width) {
-        if (!read<uint64_t>(entry) && !read<uint64_t>(entry + 8)) continue;
-        if (read<uint64_t>(entry + 32) >= lba || read<uint64_t>(entry + 40) >= lba) return false;
-    }
-    return true;
-}
-
 } // namespace pectin::storage::gpt

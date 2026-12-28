@@ -54,7 +54,6 @@ void WritebackEngine::irq_handler(OSObject *, void *, IOService *, int) noexcept
                      mbox::set_clock_rate(mbox::kClkDisp, maximum, 0u, &now) &&
                      mbox::set_clock_state(mbox::kClkDisp, 1u);
     klog("[pectin:uconsole] HVS clock: %u -> %u Hz (max %u, %s)\n", before, now, maximum, set ? "on" : "not set");
-    uconsole::debug_event("mop clock", before, set ? now : 0u);
     // A clock that already runs is enough to try. Registers without one can hang the bus.
     if (!set && !before) return false;
 

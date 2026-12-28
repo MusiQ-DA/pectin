@@ -50,6 +50,7 @@ inline constexpr uint8_t kRegAldo3V = 0x2au;
 
 inline constexpr uint8_t kRegVOff = 0x31u;
 inline constexpr uint8_t kRegOffCtrl = 0x32u;
+inline constexpr uint8_t kOffCtrlChargeLedAuto = 1u << 3;  /* the charger drives the CHGLED pin */
 inline constexpr uint8_t kRegChrgCtrl1 = 0x33u;
 inline constexpr uint8_t kRegChrgCtrl2 = 0x34u;
 inline constexpr uint8_t kRegPekKey = 0x36u;

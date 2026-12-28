@@ -16,8 +16,6 @@
 #include "rp1.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
-#include "sdhci_bcm2712.hpp"
-#include "dsi_rp1.hpp"
 
 namespace pectin::uconsole {
 namespace {
@@ -42,24 +40,9 @@ struct State {
     SavedPins saved;
 };
 State g{};
-char g_log[4096]{};
-uint32_t g_log_len = 0u;
 
 void bus_delay(uint32_t us) noexcept { udelay(us); }
 
-void log_append(const char *text) noexcept {
-    if (!text) return;
-    uint32_t len = 0u;
-    while (text[len]) ++len;
-    if (g_log_len + len + 2u >= sizeof(g_log)) {
-        mem_zero(g_log, sizeof(g_log));
-        g_log_len = 0u;
-    }
-    mem_copy(g_log + g_log_len, text, len);
-    g_log_len += len;
-    g_log[g_log_len++] = '\n';
-    g_log[g_log_len] = 0;
-}
 uint64_t bus_now() noexcept { return now_usec(); }
 
 struct Rp1Bus {
@@ -205,55 +188,6 @@ void enablePek() noexcept {
 
 }  // namespace
 
-void debug_log(const char *text) noexcept {
-    log_append(text);
-    klog("[pectin:uconsole] %s\n", text ? text : "");
-    (void)sdhci::debug_write(g_log, sizeof(g_log));
-}
-
-void debug_log_hex(const char *label, uint32_t value) noexcept {
-    char line[48];
-    size_t pos = 0u;
-    if (label) while (label[pos] && pos + 1u < sizeof(line)) { line[pos] = label[pos]; ++pos; }
-    if (pos + 11u >= sizeof(line)) { line[sizeof(line) - 1u] = 0; debug_log(line); return; }
-    line[pos++] = '=';
-    line[pos++] = '0';
-    line[pos++] = 'x';
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (int shift = 28; shift >= 0; shift -= 4)
-        line[pos++] = kHex[(value >> shift) & 0xfu];
-    line[pos] = 0;
-    debug_log(line);
-}
-
-void debug_event(const char *label, uint32_t a, uint32_t b) noexcept {
-    static uint32_t events = 0u;
-    if (!g.lock || !label) return;
-    platform::ScopedIoLock held(g.lock);
-    if (events >= 90u) return;
-    ++events;
-    char line[64];
-    size_t pos = 0u;
-    const auto hex = [&](uint32_t value) noexcept {
-        static constexpr char kHex[] = "0123456789abcdef";
-        int shift = 28;
-        while (shift > 0 && !((value >> shift) & 0xfu)) shift -= 4;
-        for (; shift >= 0; shift -= 4) line[pos++] = kHex[(value >> shift) & 0xfu];
-        line[pos++] = ' ';
-    };
-    hex(static_cast<uint32_t>(now_usec() / 1000u));
-    for (size_t i = 0u; label[i] && pos < 40u; ++i) line[pos++] = label[i];
-    line[pos++] = ' ';
-    hex(a);
-    hex(b);
-    line[pos] = 0;
-    debug_log(line);
-}
-
-void debug_flush() noexcept {
-    (void)sdhci::debug_write(g_log, sizeof(g_log));
-}
-
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {
@@ -266,15 +200,13 @@ bool init() noexcept {
         return false;
     }
 
-    debug_log("uconsole: init start");
     mbox::Telemetry tel{};
     mbox::query_telemetry(tel);
-    if (!isCm5(tel.board_rev)) { debug_log("uconsole: not CM5"); return false; }
+    if (!isCm5(tel.board_rev)) return false;
 
     g.lock = kpi_IOLockAlloc();
     if (!g.lock || !configureBus()) {
         klog("[pectin:uconsole] RP1 GPIO bank 0 unavailable\n");
-        debug_log("uconsole: GPIO map failed");
         restorePins();
         return false;
     }
@@ -291,7 +223,6 @@ bool init() noexcept {
     if (!ok) {
         klog("[pectin:uconsole] AXP228 not found at 0x%02x; leaving GPIO0/1 untouched\n",
              kAxpI2cAddress);
-        debug_log("uconsole: AXP probe failed");
         restorePins();
         return false;
     }
@@ -299,8 +230,6 @@ bool init() noexcept {
     g.present = true;
     g.chip_id = chip;
     klog("[pectin:uconsole] AXP228 detected (chip id 0x%02x); reserving GPIOs 0-3,8-13\n", chip);
-    debug_log("uconsole: AXP probe ok");
-    debug_log_hex("uconsole: chip id", chip);
     // AXP IRQ on GPIO2: plain GPIO input with pull-up, no output driver.
     configurePin(kIrqPin);
     platform::dsb_sy();
@@ -309,31 +238,12 @@ bool init() noexcept {
     g.rails_enabled = enableRails();
     if (!g.rails_enabled) {
         klog("[pectin:uconsole] warning: AXP228 rail setup did not complete\n");
-        debug_log("uconsole: rails failed");
     } else {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
-        debug_log("uconsole: rails ok");
-        uint8_t r10=0, r12=0, r13=0, r23=0, r28=0, r29=0, r2a=0;
-        (void)readReg(axp228::kRegPwrOutCtrl1, r10);
-        (void)readReg(axp228::kRegPwrOutCtrl2, r12);
-        (void)readReg(axp228::kRegPwrOutCtrl3, r13);
-        (void)readReg(axp228::kRegDcdc3V, r23);
-        (void)readReg(axp228::kRegAldo1V, r28);
-        (void)readReg(axp228::kRegAldo2V, r29);
-        (void)readReg(axp228::kRegAldo3V, r2a);
-        char line[80];
-        static constexpr char kH[] = "0123456789abcdef";
-        const uint8_t vals[7] = {r10,r12,r13,r23,r28,r29,r2a};
-        const char *labels[7] = {"10","12","13","23","28","29","2a"};
-        size_t pos = 0;
-        for (unsigned i = 0; i < 7u && pos + 12u < sizeof(line); ++i) {
-            if (i) line[pos++] = ' ';
-            line[pos++] = labels[i][0]; line[pos++] = labels[i][1];
-            line[pos++] = '='; line[pos++] = kH[vals[i] >> 4]; line[pos++] = kH[vals[i] & 15u];
-        }
-        line[pos] = 0;
-        debug_log(line);
     }
+    // Let the charger drive the charge LED, as ClockworkPi's battery driver does.
+    if (!updateReg(axp228::kRegOffCtrl, axp228::kOffCtrlChargeLedAuto, axp228::kOffCtrlChargeLedAuto))
+        klog("[pectin:uconsole] charge LED left as it was\n");
     // Battery voltage and current conversion. The charger registers stay as they are.
     (void)updateReg(axp228::kRegAdcEn1, axp228::kAdcEn1Battery, axp228::kAdcEn1Battery);
     return true;

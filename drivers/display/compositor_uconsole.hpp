@@ -48,11 +48,7 @@ void compose_thread(void *) {
                 // The panel's DMA has stopped. It may still hold the old address, so write neither
                 // buffer. WindowServer goes on without a picture.
                 release_back_buffer_locked(d, false);
-                if (++c.failed <= 2u) {
-                    kpi_IOLockUnlock(d.fb_lock);
-                    uconsole::debug_event("mop panel", c.frames, c.failed);
-                    kpi_IOLockLock(d.fb_lock);
-                }
+                ++c.failed;
                 continue;
             }
             c.outputs.taken();
@@ -61,7 +57,6 @@ void compose_thread(void *) {
         // From here on the desktop is read from the front buffer, and the other one is free.
         if (c.requests.take().pointer_image) upload_pointer(d);
         const auto list = scene_locked(d);
-        const uint32_t index = d.scan_front;
         release_back_buffer_locked(d, true);
         kpi_IOLockUnlock(d.fb_lock);
 
@@ -71,16 +66,13 @@ void compose_thread(void *) {
         if (result.ok) {
             (void)uconsole_display::present(target.phys, kPanelStride);
             c.outputs.shown();
-            const uint32_t n = ++c.frames;
-            if (n == 1u || n == 30u || n == 300u)
-                uconsole::debug_event(result.interrupt ? "mop frame" : "mop no irq", n, result.us);
-            trace_uconsole_flip(index);
+            ++c.frames;
             kpi_IOLockLock(d.fb_lock);
             continue;
         }
 
         // The panel keeps showing the last good frame.
-        if (++c.failed <= 3u) uconsole::debug_event("mop failed", result.control, result.us);
+        ++c.failed;
         klog("[pectin:uconsole] composition failed (%u so far): MOP control 0x%08x after %u us\n",
              c.failed, result.control, result.us);
         kpi_IOLockLock(d.fb_lock);
@@ -106,7 +98,6 @@ void compose_thread(void *) {
     unsigned corners = 0u;
     WritebackResult result{};
 
-    uconsole::debug_log("mop: start");
     const auto put_corners = [&](bool colored) noexcept {
         for (unsigned i = 0; i < 4u; ++i) {
             const auto p = writeback::corner(i, kDesktopSize);
@@ -134,8 +125,6 @@ void compose_thread(void *) {
         put_corners(false);
         ok = corners == 15u && g_writeback.run(scene_locked(d), kDesktopSize, output).ok;
     }
-    uconsole::debug_event(ok ? "mop ready" : "mop unusable", version & 0xffu, corners);
-    uconsole::debug_event(result.interrupt ? "mop first" : "mop first, no irq", result.control, result.us);
     klog("[pectin:uconsole] composition %s: HVS 0x%02x, corners 0x%x, control 0x%08x, %u us, interrupt %u\n",
          ok ? "ready" : "unavailable, showing a portrait desktop", version & 0xffu, corners, result.control,
          result.us, result.interrupt ? 1u : 0u);

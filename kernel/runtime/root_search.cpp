@@ -117,7 +117,6 @@ void discover_board() {
     nvram::register_controller();
     (void)uconsole::init();
     sdhci::register_service();
-    uconsole::debug_flush();
     nvme::register_nvme();
     start_addon();
 }

@@ -103,14 +103,4 @@ bool read_pek(bool &press, bool &release) noexcept;
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;
 
-/* Bring-up diagnostic log: appends to a 4 KiB in-memory buffer and writes it to
- * the unallocated gap near the end of the startup SD card (visible from a Mac
- * with read-pectin-log.sh even when the panel and UART are unavailable). */
-void debug_log(const char *text) noexcept;
-void debug_flush() noexcept;
-void debug_log_hex(const char *label, uint32_t value) noexcept;
-/* Bring-up trace of the display hand-over: uptime in ms, a label and two
- * values. Stops after a fixed number of events to keep the start of the log. */
-void debug_event(const char *label, uint32_t a, uint32_t b) noexcept;
-
 }  // namespace pectin::uconsole
