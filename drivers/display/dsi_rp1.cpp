@@ -251,13 +251,17 @@ bool panelInit() noexcept {
         configureOutputPin(uconsole::kPanelResetPin, true);
         setPinLevel(uconsole::kPanelResetPin, false);
         delayMs(panel_cwu50::kResetPulseMs);
+        logHex("dsi: rstlo", readPin(uconsole::kPanelResetPin) ? 1u : 0u);
         setPinLevel(uconsole::kPanelResetPin, true);
         delayMs(panel_cwu50::kResetHoldMs);
+        logHex("dsi: rsthi", readPin(uconsole::kPanelResetPin) ? 1u : 0u);
+        logHex("gpio: pad8", g.pads.rd32(uconsole::kPadOff(uconsole::kPanelResetPin)));
+        logHex("gpio: ctrl8", g.control.rd32(uconsole::kGpioCtrlOff(uconsole::kPanelResetPin)));
+        logHex("gpio: pad9", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
     }
 
-    /* Send the complete panel bring-up in LP command mode. The old cwu50 does
-     * not reliably answer DCS reads, so use reads only as a log hint. */
-    setLpCommands(true);
+    /* Match Linux: panel commands are sent in HS mode (no MIPI_DSI_MODE_LPM). */
+    setLpCommands(false);
     (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
     if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
     delayMs(panel_cwu50::kSlpOutWaitMs);
@@ -273,7 +277,7 @@ bool panelInit() noexcept {
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
         uconsole::debug_log("dsi: panel id read failed");
     }
-    uconsole::debug_log("dsi: panel lp init");
+    uconsole::debug_log("dsi: panel hs init");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
@@ -395,6 +399,7 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
     const uint64_t addr = platform::phys_to_rp1_dma(phys);
     logHex("fb: phys", static_cast<uint32_t>(phys));
     logHex("fb: dma", static_cast<uint32_t>(addr));
+    logHex("fb: dmahi", static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaStride, stride);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
@@ -451,6 +456,12 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.host.wr32(dsi::kDsiCmdModeCfg, 0u);
     g.host.wr32(dsi::kDsiModeCfg, 0u);
     dmaStart(fb_phys, stride_bytes);
+    logHex("dsi: vid2", g.host.rd32(dsi::kDsiVidModeCfg));
+    logHex("dsi: mode2", g.host.rd32(dsi::kDsiModeCfg));
+    logHex("dma: ctrl", g.dma.rd32(dsi::kDmaControl));
+    logHex("dma: status", g.dma.rd32(dsi::kDmaStatus));
+    logHex("dma: addrhi", g.dma.rd32(dsi::kDmaAddrHigh));
+    logHex("dma: addrlo", g.dma.rd32(dsi::kDmaAddrLow));
     applyBacklight(uconsole::kBacklightMaxLevel);
     g.ready = true;
     uconsole::debug_log("dsi: dma ok");
