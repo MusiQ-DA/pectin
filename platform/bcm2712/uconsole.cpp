@@ -210,6 +210,21 @@ void debug_log(const char *text) noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }
 
+void debug_log_hex(const char *label, uint32_t value) noexcept {
+    char line[48];
+    size_t pos = 0u;
+    if (label) while (label[pos] && pos + 1u < sizeof(line)) { line[pos] = label[pos]; ++pos; }
+    if (pos + 11u >= sizeof(line)) { line[sizeof(line) - 1u] = 0; debug_log(line); return; }
+    line[pos++] = '=';
+    line[pos++] = '0';
+    line[pos++] = 'x';
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int shift = 28; shift >= 0; shift -= 4)
+        line[pos++] = kHex[(value >> shift) & 0xfu];
+    line[pos] = 0;
+    debug_log(line);
+}
+
 void debug_flush() noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }
@@ -295,6 +310,26 @@ bool init() noexcept {
     } else {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
         debug_log("uconsole: rails ok");
+        uint8_t r10=0, r12=0, r13=0, r23=0, r28=0, r29=0, r2a=0;
+        (void)readReg(axp228::kRegPwrOutCtrl1, r10);
+        (void)readReg(axp228::kRegPwrOutCtrl2, r12);
+        (void)readReg(axp228::kRegPwrOutCtrl3, r13);
+        (void)readReg(axp228::kRegDcdc3V, r23);
+        (void)readReg(axp228::kRegAldo1V, r28);
+        (void)readReg(axp228::kRegAldo2V, r29);
+        (void)readReg(axp228::kRegAldo3V, r2a);
+        char line[80];
+        static constexpr char kH[] = "0123456789abcdef";
+        const uint8_t vals[7] = {r10,r12,r13,r23,r28,r29,r2a};
+        const char *labels[7] = {"10","12","13","23","28","29","2a"};
+        size_t pos = 0;
+        for (unsigned i = 0; i < 7u && pos + 12u < sizeof(line); ++i) {
+            if (i) line[pos++] = ' ';
+            line[pos++] = labels[i][0]; line[pos++] = labels[i][1];
+            line[pos++] = '='; line[pos++] = kH[vals[i] >> 4]; line[pos++] = kH[vals[i] & 15u];
+        }
+        line[pos] = 0;
+        debug_log(line);
     }
     (void)refresh_battery();
     (void)kpi_IOCreateThread(batteryWorker, nullptr);

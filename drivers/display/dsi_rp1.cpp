@@ -53,6 +53,18 @@ bool waitFor(Ready &&ready, uint32_t tries, uint32_t delay_us) noexcept {
     return ready();
 }
 
+void logHex(const char *label, uint32_t value) noexcept {
+    char line[48];
+    size_t pos = 0u;
+    while (label && label[pos] && pos + 1u < sizeof(line)) { line[pos] = label[pos]; ++pos; }
+    if (pos + 11u >= sizeof(line)) { line[sizeof(line)-1u] = 0; uconsole::debug_log(line); return; }
+    line[pos++] = '='; line[pos++] = '0'; line[pos++] = 'x';
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int shift = 28; shift >= 0; shift -= 4) line[pos++] = kHex[(value >> shift) & 0xfu];
+    line[pos] = 0;
+    uconsole::debug_log(line);
+}
+
 void setPinLevel(uint32_t pin, bool high) noexcept {
     const uint32_t bit = uconsole::kRioBit(pin);
     g.rio.wr32(high ? uconsole::kRioSetAlias + uconsole::kRioOut
@@ -163,6 +175,10 @@ void enableDpiClock() noexcept {
     g.clocks.wr32(dsi::kClkMipi1DpiCtrl,
                   (ctrl & ~(dsi::kClkCtrlAuxSrcMask | 0x1fu)) | 1u | dsi::kClkCtrlEnable);
     platform::dsb_sy();
+    logHex("clk: cfg", g.clocks.rd32(dsi::kClkMipi1CfgCtrl));
+    logHex("clk: dpi", g.clocks.rd32(dsi::kClkMipi1DpiCtrl));
+    logHex("clk: dpidiv", g.clocks.rd32(dsi::kClkMipi1DpiDivInt));
+    logHex("clk: dpifrac", g.clocks.rd32(dsi::kClkMipi1DpiDivFrac));
 }
 
 void configureClocks() noexcept {
@@ -262,6 +278,12 @@ bool panelInit() noexcept {
         klog("[pectin:uconsole] panel DCS id read failed; keeping %s panel\n",
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
         uconsole::debug_log("dsi: panel id read failed");
+        logHex("dsi: cmdst", g.host.rd32(dsi::kDsiCmdPktStatus));
+        logHex("dsi: physt", g.host.rd32(dsi::kDsiPhyStatus));
+        logHex("dsi: mode", g.host.rd32(dsi::kDsiModeCfg));
+        logHex("dsi: pwr", g.host.rd32(dsi::kDsiPwrUp));
+        logHex("gpio: rio", g.rio.rd32(uconsole::kRioOut));
+        logHex("gpio: oe", g.rio.rd32(uconsole::kRioOe));
         setLpCommands(false);
     }
 

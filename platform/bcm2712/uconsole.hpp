@@ -106,6 +106,7 @@ bool power_off() noexcept;
  * with read-pectin-log.sh even when the panel and UART are unavailable). */
 void debug_log(const char *text) noexcept;
 void debug_flush() noexcept;
+void debug_log_hex(const char *label, uint32_t value) noexcept;
 void signal_stage(uint32_t blinks) noexcept;
 
 }  // namespace pectin::uconsole
