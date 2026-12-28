@@ -216,11 +216,17 @@ void signal_stage(uint32_t blinks) noexcept {
     if (!readReg(axp228::kRegOffCtrl, saved)) return;
     const uint8_t on = static_cast<uint8_t>((saved & ~0x38u) | 0x30u);
     const uint8_t off = static_cast<uint8_t>(saved & ~0x38u);
-    for (uint32_t i = 0; i < blinks; ++i) {
-        (void)writeReg(axp228::kRegOffCtrl, on);
-        kpi_IOSleep(250u);
-        (void)writeReg(axp228::kRegOffCtrl, off);
-        kpi_IOSleep(250u);
+    for (uint32_t cycle = 0; cycle < 3u; ++cycle) {
+        for (uint32_t i = 0; i < blinks; ++i) {
+            (void)writeReg(axp228::kRegOffCtrl, on);
+            kpi_IOSleep(220u);
+            (void)writeReg(axp228::kRegOffCtrl, off);
+            kpi_IOSleep(220u);
+        }
+        if (cycle + 1u < 3u) {
+            (void)writeReg(axp228::kRegOffCtrl, off);
+            kpi_IOSleep(1500u);
+        }
     }
     (void)writeReg(axp228::kRegOffCtrl, saved);
 }
