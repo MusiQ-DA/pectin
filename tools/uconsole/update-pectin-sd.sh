@@ -64,19 +64,40 @@ BOOT_PART=$(diskutil list "/dev/$DISK" 2>/dev/null | awk '/BOOT/ {print $NF; exi
 [[ "$BOOT_PART" =~ ^disk[0-9]+s[0-9]+$ ]] || die "unexpected BOOT partition identifier: $BOOT_PART"
 
 echo "==> Mounting /dev/$BOOT_PART"
-diskutil mount "/dev/$BOOT_PART" >/dev/null
-MOUNT=$(diskutil info "/dev/$BOOT_PART" | awk -F': *' '/Mount Point/ {print $2; exit}')
-[[ -n "$MOUNT" && -d "$MOUNT" ]] || die "could not find BOOT mount point"
-
-echo "==> Updating BOOT files in $MOUNT"
-cp -f "$RUNTIME/BOOT/kernel_2712.img" "$MOUNT/"
-cp -f "$RUNTIME/BOOT"/bcm2712*.dtb "$MOUNT/"
-cp -f "$RUNTIME/BOOT/armstub8-2712.bin" "$MOUNT/"
-if [[ -d "$RUNTIME/BOOT/overlays" ]]; then
-    mkdir -p "$MOUNT/overlays"
-    cp -f "$RUNTIME/BOOT/overlays"/*.dtbo "$MOUNT/overlays/" 2>/dev/null || true
+MOUNTED=0
+if diskutil mount "/dev/$BOOT_PART" >/dev/null 2>&1; then
+    MOUNT=$(diskutil info "/dev/$BOOT_PART" | awk -F': *' '/Mount Point/ {print $2; exit}')
+    if [[ -n "$MOUNT" && -d "$MOUNT" ]]; then MOUNTED=1; fi
 fi
-sync
+
+if [[ $MOUNTED -eq 1 ]]; then
+    echo "==> Updating BOOT files in $MOUNT"
+    cp -f "$RUNTIME/BOOT/kernel_2712.img" "$MOUNT/"
+    cp -f "$RUNTIME/BOOT"/bcm2712*.dtb "$MOUNT/"
+    cp -f "$RUNTIME/BOOT/armstub8-2712.bin" "$MOUNT/"
+    if [[ -d "$RUNTIME/BOOT/overlays" ]]; then
+        mkdir -p "$MOUNT/overlays"
+        cp -f "$RUNTIME/BOOT/overlays"/*.dtbo "$MOUNT/overlays/" 2>/dev/null || true
+    fi
+    sync
+else
+    # macOS sometimes refuses to mount the Pectin FAT32 EFI partition even
+    # after fsck_msdos. mtools edits the filesystem in place without mounting.
+    command -v mcopy >/dev/null 2>&1 || die "BOOT mount failed and mtools is not installed (brew install mtools)"
+    echo "==> BOOT mount failed; updating with mtools (sudo required)"
+    export MTOOLS_SKIP_CHECK=1
+    dev="/dev/$BOOT_PART"
+    sudo mcopy -o -i "$dev" "$RUNTIME/BOOT/kernel_2712.img" ::/
+    for f in "$RUNTIME/BOOT"/bcm2712*.dtb "$RUNTIME/BOOT/armstub8-2712.bin"; do
+        sudo mcopy -o -i "$dev" "$f" ::/
+    done
+    if [[ -d "$RUNTIME/BOOT/overlays" ]]; then
+        sudo mmd -i "$dev" ::/overlays 2>/dev/null || true
+        for f in "$RUNTIME/BOOT/overlays"/*.dtbo; do
+            [[ -f "$f" ]] && sudo mcopy -o -i "$dev" "$f" ::/overlays/
+        done
+    fi
+fi
 
 if [[ $BUNDLE -eq 1 ]]; then
     # Pectin System is an APFS volume; mount it if the card exposes it.
@@ -101,6 +122,6 @@ if [[ $BUNDLE -eq 1 ]]; then
 fi
 
 echo "==> Unmounting and ejecting /dev/$DISK"
-diskutil unmount "$MOUNT" >/dev/null 2>&1 || true
+if [[ $MOUNTED -eq 1 ]]; then diskutil unmount "$MOUNT" >/dev/null 2>&1 || true; fi
 diskutil eject "/dev/$DISK" >/dev/null 2>&1 || true
 echo "Done. Insert the microSD into the uConsole and boot."
