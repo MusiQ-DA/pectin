@@ -1018,8 +1018,10 @@ notes and acknowledgments.
 6. **GPIO2/3 and Linux overlay I2C1.** Linux's uConsole overlay muxes GPIO2/3
    as I2C1 while using GPIO2 as the AXP IRQ; Pectin must reserve GPIO2/3 and
    verify the AXP IRQ works with GPIO2 configured as a plain GPIO input.
-6. **Boot logo latency.** Stage 1 cannot show the logo on DSI until the kext
-   initializes the panel; acceptable for bring-up, revisit later if needed.
+6. **Boot logo latency.** Stage 1 has no DSI output, so the panel stays dark
+   until the display driver starts it. The driver then draws the same logo as
+   Stage 1 ([boot_logo.hpp](../drivers/display/boot_logo.hpp)). It stays until
+   macOS draws its own startup screen, as on HDMI boards.
 7. **Battery reporting.** The power source is untested on hardware. Compare
    voltage, current and percentage with Linux, and check plugging, unplugging
    and a low battery.

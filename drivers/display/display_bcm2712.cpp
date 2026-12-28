@@ -32,6 +32,7 @@
 #include "brightness_uconsole.hpp"
 #include "uconsole.hpp"
 #include "writeback.hpp"
+#include "boot_logo.hpp"
 
 namespace pectin::display {
 
@@ -397,6 +398,12 @@ constexpr uint32_t kPanelStride = (kPanelSize.width * 4u + 63u) & ~63u;
 constexpr uint32_t kDesktopStride = (kDesktopSize.width * 4u + 63u) & ~63u;
 // Either shape fits in the same buffer.
 static_assert(kPanelStride * kPanelSize.height == kDesktopStride * kDesktopSize.height);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+constexpr uint8_t kBootLogo[] = {
+#embed "../../platform/bcm2712/pectin.rle"
+};
+#pragma clang diagnostic pop
 
 /* Bring-up trace: the scanout and link state behind a few presented frames. */
 void trace_uconsole_flip(uint32_t idx) noexcept {
@@ -2772,15 +2779,20 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     d.present_lock = kpi_IOLockAlloc();
     if (!d.fb_lock || !d.present_lock) return false;
 
-    // Fill the framebuffer white before anything scans or composes it.
-    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
-    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
-    platform::dsb_sy();
-    uconsole::debug_log_hex("fb: px0", reinterpret_cast<volatile uint32_t *>(d.fb_pixels)[0]);
+    // Stage 1 has no DSI output. Show its logo from here until macOS draws, as HDMI boards do.
+    const auto draw_logo = [&](writeback::Size size, uint32_t stride) noexcept {
+        const bool drawn = boot_logo::draw(kBootLogo, sizeof(kBootLogo), reinterpret_cast<uint32_t *>(d.fb_pixels),
+                                           size.width, size.height, stride / 4u);
+        if (!drawn) uconsole::debug_log("display: logo failed");
+        cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
+        platform::dsb_sy();
+    };
+    draw_logo(kDesktopSize, kDesktopStride);
 
     // Landscape with a cursor if the HVS and the MOP work. Otherwise the panel reads the desktop itself.
     const bool turned = compositor_start(d);
     const auto timing = turned ? dsi::turnedTiming(panel_cwu50::kTiming) : panel_cwu50::kTiming;
+    if (!turned) draw_logo(kPanelSize, kPanelStride);
     if (!turned) d.fb = {g_uconsole_fb.phys, kPanelSize.width, kPanelSize.height, kPanelStride, frame_bytes, 0u};
     const uint32_t stride = d.fb.stride;
     const uint32_t refresh = dsi::refreshMilliHz(timing);
@@ -2857,14 +2869,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     klog("[pectin:uconsole] display backend registered: %ux%u mfb=%u\n",
          timing.width, timing.height, d.mfb_instance ? 1u : 0u);
     uconsole::debug_log(d.mfb_instance ? "display: mfb ok" : "display: mfb failed");
-    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
-    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
-    platform::dsb_sy();
     if (turned) {
         platform::ScopedIoLock held(d.fb_lock);
         commit_planes_locked(d);
     }
-    uconsole::debug_log("display: white refilled");
     return d.mfb_instance != nullptr || g_boot_fb != nullptr;
 }
 

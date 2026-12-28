@@ -110,7 +110,7 @@ void compose_thread(void *) {
     const auto put_corners = [&](bool colored) noexcept {
         for (unsigned i = 0; i < 4u; ++i) {
             const auto p = writeback::corner(i, kDesktopSize);
-            desktop[p.y * (kDesktopStride / 4u) + p.x] = colored ? writeback::corner_colors[i] : 0xffffffffu;
+            desktop[p.y * (kDesktopStride / 4u) + p.x] = colored ? writeback::corner_colors[i] : 0xff000000u;
         }
         cpu_cache_clean_inv(d.fb_pixels, bytes);
         platform::dsb_sy();

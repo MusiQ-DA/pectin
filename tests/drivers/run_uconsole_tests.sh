@@ -16,3 +16,7 @@ clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
     -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
     -I "$SRC/../drivers/display" "$H/writeback_host_test.cpp" -o "$W/writeback_host_test"
 "$W/writeback_host_test"
+clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+    -I "$SRC/../drivers/display" "$H/boot_logo_host_test.cpp" -o "$W/boot_logo_host_test"
+"$W/boot_logo_host_test" "$SRC/../platform/bcm2712/pectin.rle"

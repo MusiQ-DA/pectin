@@ -14,7 +14,7 @@ Run the examples from the repository root. The table shows which tools run on th
 
 ## Regenerate the boot logo
 
-Edit [assets/pectin.svg](../assets/pectin.svg) on its opaque 3:2 canvas, then run `xcrun swift tools/graphics/boot_logo.swift`. The command replaces [platform/bcm2712/pectin.rle](../platform/bcm2712/pectin.rle) with a 336 × 224 image. Commit both files together. Manual and installer builds embed the RLE file directly.
+Edit [assets/pectin.svg](../assets/pectin.svg) on its opaque 3:2 canvas, then run `xcrun swift tools/graphics/boot_logo.swift`. The command replaces [platform/bcm2712/pectin.rle](../platform/bcm2712/pectin.rle) with a 336 × 224 image. Commit both files together. Manual and installer builds embed the RLE file directly, once for Stage 1 and once in the display driver for the uConsole’s panel.
 
 ## Inspect a Metal library
 
