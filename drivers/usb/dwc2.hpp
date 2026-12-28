@@ -29,6 +29,7 @@ inline constexpr uint32_t kGhwcfg2 = 0x048u;
 inline constexpr uint32_t kGhwcfg3 = 0x04cu;
 inline constexpr uint32_t kHptxfsiz = 0x100u;
 inline constexpr uint32_t kHcfg = 0x400u;
+inline constexpr uint32_t kHfir = 0x404u;
 inline constexpr uint32_t kHfnum = 0x408u;
 inline constexpr uint32_t kHaint = 0x414u;
 inline constexpr uint32_t kHaintmsk = 0x418u;
@@ -204,7 +205,11 @@ public:
         writePort(0u, kPortReset);
         for (unsigned i = 0u; i < 100u; ++i) {
             bus_->sleep_us(1000u);
-            if (enabled()) return true;
+            if (!enabled()) continue;
+            /* Microframe length in 60 MHz PHY clocks; writable once enabled. */
+            if (portSpeed() == Speed::High) bus_->wr32(kHfir, 7500u - 1u);
+            writePort(kPortConnectChange | kPortEnableChange, 0u); /* our own doing */
+            return true;
         }
         return false;
     }
@@ -245,6 +250,11 @@ public:
         }
         c.aborting = true;
         bus_->wr32(hcchar(ch), bus_->rd32(hcchar(ch)) | kCharDisable | kCharEnable);
+    }
+
+    /* Give up on a channel that does not halt, as after a disconnect. */
+    void drop(unsigned ch) noexcept {
+        if (ch < channels_ && ch_[ch].phase != Phase::Idle) finish(ch, Status::Aborted);
     }
 
     /* The interrupt handler. Returns the channels that finished. */

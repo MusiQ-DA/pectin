@@ -37,6 +37,16 @@
         "kSlotUsbHcCreatePorts": [360, "__ZN22AppleUSBHostController11createPortsEv"]
       }
     },
+    "__ZTV24AppleUSB20HostController": {
+      "count": 391,
+      "constant": "kVtableSlotsAppleUSB20HostController",
+      "methods": {
+        "kSlotUsb20ClosePipeGated": [329, "__ZN24AppleUSB20HostController14closePipeGatedEP13IOUSBHostPipe"],
+        "kSlotUsb20SetupSplitRouting": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
+        "kSlotUsb20CreateSetAddressPipeGated": [388, "___cxa_pure_virtual"],
+        "kSlotUsb20AddressInUse": [390, "___cxa_pure_virtual"]
+      }
+    },
     "__ZTV16AppleUSBHostPort": {
       "count": 343,
       "constant": "kVtableSlotsAppleUSBHostPort"

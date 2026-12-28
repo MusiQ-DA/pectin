@@ -696,9 +696,23 @@ enumerates as:
 - a vendor-defined interface (page 0xff31, usage 0x75, 32-byte reports),
   likely used for keyboard configuration/backlight control.
 
-Most of this is standard USB HID and should work with macOS's Apple HID stack
-through Pectin's USB path without a custom driver. The likely gaps are the
-uConsole-specific keys: brightness keys (which need to reach the DSI
+The hub is on BCM2712's internal USB 2.0 controller (a Synopsys DWC2 at
+`0x1000480000`, GIC SPI 73), not on RP1's xHCI controllers, so Apple's xHCI
+driver cannot reach it. `drivers/usb/dwc2_host.cpp` subclasses Apple's
+`AppleUSB20HostController` for it, and everything above that (hub, composite
+device, HID) is Apple's. `drivers/usb/dwc2.hpp` is the register engine.
+A driver for only the keyboard and trackball would have been smaller, but would
+have left out macOS's own HID handling and every other device on that hub.
+
+Limits and tradeoffs:
+
+- Interrupt endpoints are polled at most every 4 ms although the keyboard asks
+  for 1 ms. It has three such endpoints, and the start-of-frame interrupts that
+  split transactions need would otherwise run at about 8,000 a second.
+- Isochronous endpoints, and so USB audio on this hub, are not supported yet.
+- The root port never suspends.
+
+The likely gaps are the uConsole-specific keys: brightness keys (which need to reach the DSI
 backlight), power/sleep keys (which should use the same macOS power-key policy
 as `PectinPi5PowerButton`), and any keyboard-backlight or vendor keys on the
 0xff31 interface.

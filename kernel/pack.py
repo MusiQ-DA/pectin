@@ -530,6 +530,18 @@ def main():
     dt.children["/device-tree/arm-io"].append(mmc0_path)
     dt.children[mmc0_path] = []
 
+    # BCM2712 internal DWC2 USB controller (uConsole keyboard). Both Pi 5 DTBs specify SPI 73, level high.
+    otg_path = "/device-tree/arm-io/usb-otg"
+    dt.nodes[otg_path] = {
+        "name": Property("name", b"usb-otg\x00"),
+        "compatible": Property("compatible", b"brcm,bcm2835-usb\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0x480000, 0x10000)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 105, 1)),
+    }
+    dt.children["/device-tree/arm-io"].append(otg_path)
+    dt.children[otg_path] = []
+
     # BCM2712 VideoCore Property Mailbox. Both Pi 5 DTBs specify SPI 33, level high.
     mbox_path = "/device-tree/arm-io/mailbox"
     dt.nodes[mbox_path] = {
