@@ -300,11 +300,16 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IORS232SerialStreamSync_ctor", "__ZN23IORS232SerialStreamSyncC2EPK11OSMetaClass"),
     ("kpi_vtable_IORS232SerialStreamSync", "__ZTV23IORS232SerialStreamSync"),
     ("kpi_gMetaClass_IORS232SerialStreamSync", "__ZN23IORS232SerialStreamSync10gMetaClassE"),
-    # uConsole battery (AppleCallbackPowerSource)
+    # uConsole battery (AppleCallbackPowerSource) and panel brightness (USB Monitor Control HID)
     ("kpi_OSSymbol_withCString", "__ZN8OSSymbol11withCStringEPKc"),
     ("kpi_vtable_AppleCallbackPowerSourceProvider", "__ZTV32AppleCallbackPowerSourceProvider"),
     ("kpi_gMetaClass_AppleCallbackPowerSourceProvider", "__ZN32AppleCallbackPowerSourceProvider10gMetaClassE"),
     ("kpi_AppleCallbackPowerSourceProvider_ctor", "__ZN32AppleCallbackPowerSourceProviderC2EPK11OSMetaClass"),
+    ("kpi_vtable_IOHIDDevice", "__ZTV11IOHIDDevice"),
+    ("kpi_gMetaClass_IOHIDDevice", "__ZN11IOHIDDevice10gMetaClassE"),
+    ("kpi_IOHIDDevice_ctor", "__ZN11IOHIDDeviceC2EPK11OSMetaClass"),
+    ("kpi_IOHIDDevice_init", "__ZN11IOHIDDevice4initEP12OSDictionary"),
+    ("kpi_IOHIDDevice_start", "__ZN11IOHIDDevice5startEP9IOService"),
     # Native HDMI output through IOAudioFamily.
     ("kpi_OSMetaClass_getClassSize", "__ZNK11OSMetaClass12getClassSizeEv"),
     ("kpi_IOService_detach", "__ZN9IOService6detachEPS_"),

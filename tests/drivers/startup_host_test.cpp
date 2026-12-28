@@ -147,6 +147,7 @@ void bootdev::publish_boot_uuid(uint64_t id) noexcept {
 bool pwrbtn::start() noexcept { return record("button"); }
 bool smc::start() noexcept { return record("smc"); }
 void battery::start() noexcept { record("battery"); }
+void brightness::start() noexcept { record("brightness"); }
 void dwc2_host::init() noexcept { record("usb"); }
 void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
@@ -177,10 +178,10 @@ int main(int argc, char **argv) {
     expect({"lookup", "media", "verify", "release sd"});
     result = 0;
     assert(!pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags));
-    expect({"lookup", "media", "verify", "uuid", "button", "smc", "battery", "release sd", "audio",
+    expect({"lookup", "media", "verify", "uuid", "button", "smc", "battery", "brightness", "release sd", "audio",
             "camera", "usb"});
     assert(!pectin::pectin_find_bsd_root(nullptr, sizeof(name), &dev, &flags));
-    expect({"lookup", "button", "smc", "battery", "release sd", "audio",
+    expect({"lookup", "button", "smc", "battery", "brightness", "release sd", "audio",
             "camera", "usb"});
     result = -1;
     assert(pectin::pectin_find_bsd_root(name, 0, &dev, &flags) == -1);
