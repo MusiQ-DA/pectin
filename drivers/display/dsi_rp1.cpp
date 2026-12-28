@@ -524,6 +524,10 @@ bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.dma.wr32(dsi::kDmaStride, stride_bytes);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));
     g.dma.wr32(dsi::kDmaAddrLow, static_cast<uint32_t>(addr & 0xffffffffu));
+    /* DMA_READY is sticky and set every frame. Drop the one from an earlier frame
+     * after the address is written, so wait_frame() sees this buffer being taken.
+     * A frame boundary in between only costs one more frame of waiting. */
+    g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqDmaReady);
     platform::dsb_sy();
     return true;
 }
