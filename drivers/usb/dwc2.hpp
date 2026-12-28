@@ -1,0 +1,516 @@
+#pragma once
+/* Synopsys DesignWare USB 2.0 OTG (DWC2) host engine for BCM2712's internal
+ * controller at 0x1000480000, which carries the uConsole keyboard and trackball.
+ *
+ * Buffer DMA, one stage (SETUP, DATA or STATUS) or one interrupt poll per host
+ * channel. Low and full speed devices behind the high-speed hub use split
+ * transactions. The engine only touches registers: the caller owns buffers,
+ * locking and scheduling, and calls service() from the interrupt handler, because
+ * a periodic complete-split must follow its start-split within the same frame.
+ *
+ * Register layout checked against raspberrypi/linux drivers/usb/dwc2/{hw.h,
+ * params.c,core.c}. Split rules follow USB 2.0, section 11.18.
+ *
+ * Pure freestanding header: no kernel dependencies, host-testable. */
+
+#include <stdint.h>
+
+namespace pectin::dwc2 {
+
+inline constexpr uint32_t kGahbcfg = 0x008u;
+inline constexpr uint32_t kGusbcfg = 0x00cu;
+inline constexpr uint32_t kGrstctl = 0x010u;
+inline constexpr uint32_t kGintsts = 0x014u;
+inline constexpr uint32_t kGintmsk = 0x018u;
+inline constexpr uint32_t kGrxfsiz = 0x024u;
+inline constexpr uint32_t kGnptxfsiz = 0x028u;
+inline constexpr uint32_t kGsnpsid = 0x040u;
+inline constexpr uint32_t kGhwcfg2 = 0x048u;
+inline constexpr uint32_t kGhwcfg3 = 0x04cu;
+inline constexpr uint32_t kHptxfsiz = 0x100u;
+inline constexpr uint32_t kHcfg = 0x400u;
+inline constexpr uint32_t kHfnum = 0x408u;
+inline constexpr uint32_t kHaint = 0x414u;
+inline constexpr uint32_t kHaintmsk = 0x418u;
+inline constexpr uint32_t kHprt = 0x440u;
+inline constexpr uint32_t kPcgctl = 0xe00u;
+constexpr uint32_t hcchar(unsigned ch) noexcept { return 0x500u + 0x20u * ch; }
+constexpr uint32_t hcsplt(unsigned ch) noexcept { return 0x504u + 0x20u * ch; }
+constexpr uint32_t hcint(unsigned ch) noexcept { return 0x508u + 0x20u * ch; }
+constexpr uint32_t hcintmsk(unsigned ch) noexcept { return 0x50cu + 0x20u * ch; }
+constexpr uint32_t hctsiz(unsigned ch) noexcept { return 0x510u + 0x20u * ch; }
+constexpr uint32_t hcdma(unsigned ch) noexcept { return 0x514u + 0x20u * ch; }
+
+/* GAHBCFG: BCM283x and later use the burst field for AXI settings; bit 4 waits
+ * for outstanding AXI writes (Linux dwc2_set_bcm_params). */
+inline constexpr uint32_t kAhbGlobalInt = 1u << 0;
+inline constexpr uint32_t kAhbWaitAxiWrites = 1u << 4;
+inline constexpr uint32_t kAhbDma = 1u << 5;
+inline constexpr uint32_t kUsbcfgPhyIf16 = 1u << 3;
+inline constexpr uint32_t kUsbcfgUlpi = 1u << 4;
+inline constexpr uint32_t kUsbcfgFsPhy = 1u << 6;
+inline constexpr uint32_t kUsbcfgForceHost = 1u << 29;
+inline constexpr uint32_t kUsbcfgForceDevice = 1u << 30;
+inline constexpr uint32_t kRstCore = 1u << 0;
+inline constexpr uint32_t kRstRxFlush = 1u << 4;
+inline constexpr uint32_t kRstTxFlushAll = (1u << 5) | (0x10u << 6);
+inline constexpr uint32_t kRstCoreDone = 1u << 29;
+inline constexpr uint32_t kRstAhbIdle = 1u << 31;
+inline constexpr uint32_t kIntHostMode = 1u << 0;
+inline constexpr uint32_t kIntSof = 1u << 3;
+inline constexpr uint32_t kIntPort = 1u << 24;
+inline constexpr uint32_t kIntChannels = 1u << 25;
+inline constexpr uint32_t kIntDisconnect = 1u << 29;
+
+inline constexpr uint32_t kPortConnected = 1u << 0;
+inline constexpr uint32_t kPortConnectChange = 1u << 1;
+inline constexpr uint32_t kPortEnabled = 1u << 2; /* write 1 disables the port */
+inline constexpr uint32_t kPortEnableChange = 1u << 3;
+inline constexpr uint32_t kPortOvercurrentChange = 1u << 5;
+inline constexpr uint32_t kPortReset = 1u << 8;
+inline constexpr uint32_t kPortPower = 1u << 12;
+inline constexpr uint32_t kPortWriteOneClear =
+    kPortConnectChange | kPortEnabled | kPortEnableChange | kPortOvercurrentChange;
+
+inline constexpr uint32_t kChTransferDone = 1u << 0;
+inline constexpr uint32_t kChHalted = 1u << 1;
+inline constexpr uint32_t kChAhbError = 1u << 2;
+inline constexpr uint32_t kChStall = 1u << 3;
+inline constexpr uint32_t kChNak = 1u << 4;
+inline constexpr uint32_t kChAck = 1u << 5;
+inline constexpr uint32_t kChNyet = 1u << 6;
+inline constexpr uint32_t kChXactError = 1u << 7;
+inline constexpr uint32_t kChBabble = 1u << 8;
+inline constexpr uint32_t kChFrameOverrun = 1u << 9;
+inline constexpr uint32_t kChToggleError = 1u << 10;
+inline constexpr uint32_t kCharDisable = 1u << 30;
+inline constexpr uint32_t kCharEnable = 1u << 31;
+inline constexpr uint32_t kCharOddFrame = 1u << 29;
+inline constexpr uint32_t kSplitComplete = 1u << 16;
+inline constexpr uint32_t kSplitEnable = 1u << 31;
+
+inline constexpr unsigned kMaxChannels = 16u;
+
+enum class Speed : uint8_t { Full = 0, Low = 1, High = 2 };
+enum class Type : uint8_t { Control = 0, Isochronous = 1, Bulk = 2, Interrupt = 3 };
+enum class Pid : uint8_t { Data0 = 0, Data1 = 2, Setup = 3 };
+enum class Status : uint8_t { Busy, Done, Nak, Stall, Error, Babble, BusError, Aborted };
+
+struct Target {
+    uint8_t address = 0u;
+    uint8_t endpoint = 0u;
+    uint16_t max_packet = 8u;
+    Speed speed = Speed::High;
+    Type type = Type::Control;
+    uint8_t hub = 0u;      /* high-speed hub whose TT serves a slower device */
+    uint8_t hub_port = 0u;
+};
+
+struct Transfer {
+    Target target;
+    bool in = false;
+    Pid pid = Pid::Data0;
+    uint32_t dma = 0u;     /* DWORD aligned; IN buffers hold whole packets */
+    uint32_t length = 0u;
+};
+
+struct Result {
+    Status status = Status::Aborted;
+    uint32_t actual = 0u;
+    Pid next = Pid::Data0;
+};
+
+constexpr uint32_t characteristics(const Target &t, bool in) noexcept {
+    return (t.max_packet & 0x7ffu) | ((t.endpoint & 15u) << 11) | (in ? 1u << 15 : 0u) |
+           (t.speed == Speed::Low ? 1u << 17 : 0u) | (static_cast<uint32_t>(t.type) << 18) |
+           (1u << 20) | ((t.address & 0x7fu) << 22);
+}
+
+constexpr uint32_t splitControl(const Target &t) noexcept {
+    return kSplitEnable | (3u << 14) | ((t.hub & 0x7fu) << 7) | (t.hub_port & 0x7fu);
+}
+
+constexpr Pid flip(Pid pid) noexcept { return pid == Pid::Data1 ? Pid::Data0 : Pid::Data1; }
+
+/* Bus: rd32(offset), wr32(offset, value), sleep_us(us). */
+template <class Bus>
+class Host {
+public:
+    explicit constexpr Host(Bus &bus) noexcept : bus_(&bus) {}
+
+    bool present() const noexcept {
+        const uint32_t id = bus_->rd32(kGsnpsid);
+        return (id >> 16) == 0x4f54u && ((bus_->rd32(kGhwcfg2) >> 3) & 3u) == 2u; /* "OT", internal DMA */
+    }
+
+    /* Reset the core into host mode and power the root port. Interrupts stay off. */
+    bool reset() noexcept {
+        if (!present()) return false;
+        bus_->wr32(kGahbcfg, 0u);
+        bus_->wr32(kGintmsk, 0u);
+        bus_->wr32(kPcgctl, 0u);
+        if (!coreReset()) return false;
+        uint32_t cfg = bus_->rd32(kGusbcfg);
+        cfg &= ~(kUsbcfgPhyIf16 | kUsbcfgUlpi | kUsbcfgFsPhy | kUsbcfgForceDevice);
+        bus_->wr32(kGusbcfg, cfg | kUsbcfgForceHost);
+        if (!coreReset()) return false; /* the PHY selection takes effect on reset */
+        if (!waitFor(kGintsts, kIntHostMode, kIntHostMode, 200000u)) return false;
+
+        const uint32_t hw2 = bus_->rd32(kGhwcfg2);
+        channels_ = ((hw2 >> 14) & 15u) + 1u;
+        bus_->wr32(kHcfg, bus_->rd32(kHcfg) & ~7u); /* 30/60 MHz UTMI clock, high speed allowed */
+        /* FIFO words, as Linux sizes them for this controller. */
+        bus_->wr32(kGrxfsiz, kRxWords);
+        bus_->wr32(kGnptxfsiz, (kNonPeriodicWords << 16) | kRxWords);
+        bus_->wr32(kHptxfsiz, (kPeriodicWords << 16) | (kRxWords + kNonPeriodicWords));
+        bus_->wr32(kGrstctl, kRstTxFlushAll);
+        if (!waitFor(kGrstctl, 1u << 5, 0u, 10000u)) return false;
+        bus_->wr32(kGrstctl, kRstRxFlush);
+        if (!waitFor(kGrstctl, kRstRxFlush, 0u, 10000u)) return false;
+        for (unsigned i = 0u; i < channels_; ++i) {
+            bus_->wr32(hcintmsk(i), 0u);
+            bus_->wr32(hcint(i), 0xffffffffu);
+            ch_[i] = {};
+        }
+        bus_->wr32(kGahbcfg, kAhbDma | kAhbWaitAxiWrites);
+        bus_->wr32(kGintsts, 0xffffffffu);
+        writePort(kPortPower, 0u);
+        return true;
+    }
+
+    void enableInterrupts() noexcept {
+        bus_->wr32(kHaintmsk, (1u << channels_) - 1u);
+        bus_->wr32(kGintmsk, kIntPort | kIntChannels | kIntDisconnect);
+        bus_->wr32(kGahbcfg, bus_->rd32(kGahbcfg) | kAhbGlobalInt);
+    }
+    void disableInterrupts() noexcept {
+        bus_->wr32(kGahbcfg, bus_->rd32(kGahbcfg) & ~kAhbGlobalInt);
+        bus_->wr32(kGintmsk, 0u);
+    }
+
+    unsigned channels() const noexcept { return channels_; }
+    uint32_t port() const noexcept { return bus_->rd32(kHprt); }
+    bool connected() const noexcept { return port() & kPortConnected; }
+    bool enabled() const noexcept { return port() & kPortEnabled; }
+    Speed portSpeed() const noexcept {
+        const uint32_t s = (port() >> 17) & 3u;
+        return s == 0u ? Speed::High : s == 1u ? Speed::Full : Speed::Low;
+    }
+
+    /* Drive reset, then wait for the port to enable itself. Sleeps. */
+    bool resetPort() noexcept {
+        writePort(kPortReset, 0u);
+        bus_->sleep_us(60000u);
+        writePort(0u, kPortReset);
+        for (unsigned i = 0u; i < 100u; ++i) {
+            bus_->sleep_us(1000u);
+            if (enabled()) return true;
+        }
+        return false;
+    }
+
+    bool idle(unsigned ch) const noexcept { return ch < channels_ && ch_[ch].phase == Phase::Idle; }
+    const Result &result(unsigned ch) const noexcept { return ch_[ch].result; }
+    uint32_t frame() const noexcept { return bus_->rd32(kHfnum) & 0x3fffu; }
+
+    bool start(unsigned ch, const Transfer &t) noexcept {
+        if (!idle(ch) || (t.dma & 3u) || !t.target.max_packet ||
+            t.target.type == Type::Isochronous) return false;
+        const uint32_t packets = packetCount(t.length, t.target.max_packet);
+        if (packets > 1023u || packets * t.target.max_packet > 0x7ffffu) return false;
+        auto &c = ch_[ch];
+        c = {};
+        c.transfer = t;
+        c.pid = t.pid;
+        c.result.status = Status::Busy;
+        c.split = t.target.speed != Speed::High && t.target.hub != 0u;
+        if (c.split && t.target.type == Type::Interrupt) {
+            wait(ch, Phase::WaitStart);
+        } else {
+            launch(ch, false);
+        }
+        return true;
+    }
+
+    /* Ask the core to stop a channel. service() reports it once it has halted. */
+    void abort(unsigned ch) noexcept {
+        if (ch >= channels_) return;
+        auto &c = ch_[ch];
+        if (c.phase == Phase::Idle) return;
+        if (c.phase != Phase::Running) {
+            /* Nothing is on the bus: no halt will come. */
+            finish(ch, Status::Aborted);
+            finished_ |= 1u << ch;
+            return;
+        }
+        c.aborting = true;
+        bus_->wr32(hcchar(ch), bus_->rd32(hcchar(ch)) | kCharDisable | kCharEnable);
+    }
+
+    /* The interrupt handler. Returns the channels that finished. */
+    uint32_t service() noexcept {
+        uint32_t finished = finished_;
+        finished_ = 0u;
+        const uint32_t pending = bus_->rd32(kGintsts) & bus_->rd32(kGintmsk);
+        if (pending & (kIntPort | kIntDisconnect)) {
+            const uint32_t changes = port() & (kPortConnectChange | kPortEnableChange | kPortOvercurrentChange);
+            writePort(changes, 0u);
+            bus_->wr32(kGintsts, kIntDisconnect);
+            port_changed_ = true;
+        }
+        if (pending & kIntChannels) {
+            const uint32_t halted = bus_->rd32(kHaint);
+            for (unsigned i = 0u; i < channels_; ++i)
+                if ((halted & (1u << i)) && halt(i)) finished |= 1u << i;
+        }
+        if (pending & kIntSof) {
+            bus_->wr32(kGintsts, kIntSof);
+            microframe();
+        }
+        return finished;
+    }
+
+    bool takePortChange() noexcept {
+        const bool changed = port_changed_;
+        port_changed_ = false;
+        return changed;
+    }
+
+private:
+    static constexpr uint32_t kRxWords = 774u, kNonPeriodicWords = 256u, kPeriodicWords = 512u;
+    static constexpr unsigned kErrorLimit = 3u;
+
+    enum class Phase : uint8_t { Idle, Running, WaitStart, WaitRetry, WaitComplete };
+
+    struct Channel {
+        Transfer transfer{};
+        Result result{};
+        Pid pid = Pid::Data0;
+        Phase phase = Phase::Idle;
+        bool split = false;
+        bool completing = false; /* the running transaction is a complete-split */
+        bool aborting = false;
+        uint8_t errors = 0u;
+        uint16_t not_yet = 0u;
+        uint8_t complete_at = 0u; /* microframe of the next periodic complete-split */
+        uint32_t packets = 0u;   /* programmed for the running transaction */
+        uint32_t bytes = 0u;
+    };
+
+    static constexpr uint32_t packetCount(uint32_t length, uint32_t mps) noexcept {
+        return length ? (length + mps - 1u) / mps : 1u;
+    }
+
+    bool waitFor(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us) noexcept {
+        for (uint32_t spent = 0u;; spent += 10u) {
+            if ((bus_->rd32(reg) & mask) == want) return true;
+            if (spent >= us) return false;
+            bus_->sleep_us(10u);
+        }
+    }
+
+    bool coreReset() noexcept {
+        if (!waitFor(kGrstctl, kRstAhbIdle, kRstAhbIdle, 10000u)) return false;
+        bus_->wr32(kGrstctl, kRstCore);
+        if ((bus_->rd32(kGsnpsid) & 0xffffu) < 0x420au) {
+            if (!waitFor(kGrstctl, kRstCore, 0u, 10000u)) return false;
+        } else {
+            if (!waitFor(kGrstctl, kRstCoreDone, kRstCoreDone, 10000u)) return false;
+            bus_->wr32(kGrstctl, (bus_->rd32(kGrstctl) & ~kRstCore) | kRstCoreDone);
+        }
+        bus_->sleep_us(1000u);
+        return waitFor(kGrstctl, kRstAhbIdle, kRstAhbIdle, 10000u);
+    }
+
+    void writePort(uint32_t set, uint32_t clear) noexcept {
+        bus_->wr32(kHprt, (bus_->rd32(kHprt) & ~(kPortWriteOneClear | clear)) | set);
+    }
+
+    void wait(unsigned ch, Phase phase) noexcept {
+        ch_[ch].phase = phase;
+        const uint32_t mask = bus_->rd32(kGintmsk);
+        if (!(mask & kIntSof)) {
+            bus_->wr32(kGintsts, kIntSof);
+            bus_->wr32(kGintmsk, mask | kIntSof);
+        }
+    }
+
+    void launch(unsigned ch, bool complete) noexcept {
+        auto &c = ch_[ch];
+        const auto &t = c.transfer;
+        const uint32_t mps = t.target.max_packet;
+        const uint32_t left = t.length - c.result.actual;
+        c.packets = c.split ? 1u : packetCount(left, mps);
+        /* IN always asks for whole packets; a short one ends the transfer. */
+        c.bytes = t.in ? c.packets * mps : (c.split && left > mps ? mps : left);
+        if (t.in && !t.length) c.bytes = 0u;
+        c.completing = complete;
+        c.phase = Phase::Running;
+
+        uint32_t split = 0u;
+        if (c.split) split = splitControl(t.target) | (complete ? kSplitComplete : 0u);
+        /* The data of an OUT goes with the start-split. */
+        const uint32_t size = complete && !t.in ? 0u : c.bytes;
+        bus_->wr32(hcint(ch), 0xffffffffu);
+        bus_->wr32(hcintmsk(ch), kChHalted);
+        bus_->wr32(hcsplt(ch), split);
+        bus_->wr32(hctsiz(ch), size | (c.packets << 19) | (static_cast<uint32_t>(c.pid) << 29));
+        bus_->wr32(hcdma(ch), t.dma + c.result.actual);
+        uint32_t character = characteristics(t.target, t.in) | kCharEnable;
+        /* Periodic transactions go out in the next microframe. */
+        if (t.target.type == Type::Interrupt && !(frame() & 1u)) character |= kCharOddFrame;
+        bus_->wr32(hcchar(ch), character);
+    }
+
+    bool finish(unsigned ch, Status status) noexcept {
+        auto &c = ch_[ch];
+        bus_->wr32(hcintmsk(ch), 0u);
+        c.phase = Phase::Idle;
+        c.result.status = status;
+        c.result.next = c.pid;
+        return true;
+    }
+
+    bool failed(unsigned ch) noexcept {
+        auto &c = ch_[ch];
+        if (++c.errors >= kErrorLimit) return finish(ch, Status::Error);
+        if (c.split) {
+            c.not_yet = 0u;
+            wait(ch, c.transfer.target.type == Type::Interrupt ? Phase::WaitStart : Phase::WaitRetry);
+        } else {
+            launch(ch, false);
+        }
+        return false;
+    }
+
+    /* A channel has halted. Returns true when its transfer is over. */
+    bool halt(unsigned ch) noexcept {
+        auto &c = ch_[ch];
+        const uint32_t why = bus_->rd32(hcint(ch));
+        bus_->wr32(hcint(ch), why);
+        if (c.phase != Phase::Running || !(why & kChHalted)) return false;
+        const uint32_t size = bus_->rd32(hctsiz(ch));
+        if (why & kChAhbError) return finish(ch, Status::BusError);
+        if (c.aborting && !(why & kChTransferDone)) return finish(ch, Status::Aborted);
+        if (why & kChStall) return finish(ch, Status::Stall);
+        if (why & kChBabble) return finish(ch, Status::Babble);
+        return c.split ? haltSplit(ch, why, size) : haltDirect(ch, why, size);
+    }
+
+    bool haltDirect(unsigned ch, uint32_t why, uint32_t size) noexcept {
+        auto &c = ch_[ch];
+        const auto &t = c.transfer;
+        const uint32_t mps = t.target.max_packet;
+        const Pid next = static_cast<Pid>((size >> 29) & 3u);
+        if (why & kChTransferDone) {
+            const uint32_t moved = t.in ? c.bytes - (size & 0x7ffffu) : c.bytes;
+            c.result.actual += moved;
+            if (c.result.actual > t.length) c.result.actual = t.length;
+            c.pid = t.pid == Pid::Setup ? Pid::Data1 : next;
+            return finish(ch, Status::Done);
+        }
+        /* Keep the packets that did get through before the halt. */
+        const uint32_t remaining = (size >> 19) & 0x3ffu;
+        if (remaining < c.packets) {
+            c.result.actual += (c.packets - remaining) * mps;
+            if (c.result.actual > t.length) c.result.actual = t.length;
+            c.pid = next;
+            c.errors = 0u;
+        }
+        if (why & (kChXactError | kChToggleError)) return failed(ch);
+        if (t.target.type == Type::Interrupt) return finish(ch, Status::Nak); /* NAK or frame overrun */
+        if (why & (kChNak | kChNyet | kChFrameOverrun)) {
+            wait(ch, Phase::WaitRetry);
+            return false;
+        }
+        return failed(ch);
+    }
+
+    bool haltSplit(unsigned ch, uint32_t why, uint32_t size) noexcept {
+        auto &c = ch_[ch];
+        const auto &t = c.transfer;
+        const bool periodic = t.target.type == Type::Interrupt;
+        if (why & (kChXactError | kChToggleError)) return failed(ch);
+        if (why & kChFrameOverrun) {
+            /* The microframe was missed. The transaction never went out. */
+            if (periodic) return finish(ch, Status::Nak);
+            wait(ch, Phase::WaitRetry);
+            return false;
+        }
+        if (!c.completing) {
+            if (why & kChNak) { /* the TT has no free buffer */
+                wait(ch, periodic ? Phase::WaitStart : Phase::WaitRetry);
+                return false;
+            }
+            if (!(why & (kChAck | kChTransferDone))) return failed(ch);
+            c.not_yet = 0u;
+            if (periodic) {
+                c.complete_at = static_cast<uint8_t>(((bus_->rd32(kHfnum) & 7u) + 2u) & 7u);
+                wait(ch, Phase::WaitComplete);
+            } else {
+                launch(ch, true);
+            }
+            return false;
+        }
+        if (why & kChNak) {
+            if (periodic) return finish(ch, Status::Nak);
+            c.errors = 0u;
+            wait(ch, Phase::WaitRetry);
+            return false;
+        }
+        if (why & kChNyet) {
+            /* Periodic: at most three complete-splits. Others: give the device time. */
+            if (++c.not_yet >= (periodic ? 3u : 400u)) return failed(ch);
+            c.complete_at = static_cast<uint8_t>((bus_->rd32(kHfnum) + 1u) & 7u);
+            wait(ch, Phase::WaitComplete);
+            return false;
+        }
+        if (!(why & (kChAck | kChTransferDone))) return failed(ch);
+
+        const uint32_t moved = t.in ? c.bytes - (size & 0x7ffffu) : c.bytes;
+        c.result.actual += moved;
+        if (c.result.actual > t.length) c.result.actual = t.length;
+        c.pid = t.pid == Pid::Setup ? Pid::Data1 : flip(c.pid);
+        c.errors = 0u;
+        if (c.result.actual >= t.length || moved < t.target.max_packet) return finish(ch, Status::Done);
+        if (periodic) wait(ch, Phase::WaitStart);
+        else launch(ch, false);
+        return false;
+    }
+
+    /* Start-of-frame work. Runs only while a channel waits for a microframe. */
+    void microframe() noexcept {
+        const uint32_t now = bus_->rd32(kHfnum) & 7u;
+        bool waiting = false;
+        for (unsigned i = 0u; i < channels_; ++i) {
+            auto &c = ch_[i];
+            const bool periodic = c.transfer.target.type == Type::Interrupt;
+            switch (c.phase) {
+            case Phase::WaitStart:
+                /* The start-split goes out in microframe 0 to 2, so that its
+                 * complete-splits still fit into the same frame. */
+                if (now == 7u || now <= 1u) launch(i, false);
+                else waiting = true;
+                break;
+            case Phase::WaitRetry:
+                launch(i, false);
+                break;
+            case Phase::WaitComplete:
+                if (!periodic || ((now + 1u - c.complete_at) & 7u) < 4u) launch(i, true);
+                else waiting = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!waiting) bus_->wr32(kGintmsk, bus_->rd32(kGintmsk) & ~kIntSof);
+    }
+
+    Bus *bus_;
+    unsigned channels_ = 0u;
+    uint32_t finished_ = 0u;
+    bool port_changed_ = false;
+    Channel ch_[kMaxChannels]{};
+};
+
+} // namespace pectin::dwc2
