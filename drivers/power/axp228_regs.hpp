@@ -128,7 +128,7 @@ inline constexpr uint8_t kAldo3 = 1u << 7;
 }  // namespace out3
 
 inline constexpr uint8_t kOut1Uconsole =
-    out1::kDcdc3 | out1::kAldo1 | out1::kAldo2;
+    out1::kDc5Ldo | out1::kDcdc1 | out1::kDcdc3 | out1::kAldo1 | out1::kAldo2;
 inline constexpr uint8_t kOut2Uconsole =
     out2::kEldo1 | out2::kEldo2 | out2::kEldo3 |
     out2::kDldo1 | out2::kDldo2 | out2::kDldo3 | out2::kDldo4;

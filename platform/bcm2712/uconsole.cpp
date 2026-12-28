@@ -168,7 +168,8 @@ bool isCm5(uint32_t revision) noexcept {
 }
 
 bool enableRails() noexcept {
-    // Voltage selectors: DCDC3 = 1.8 V, ALDO1/2/3 = 3.3 V.
+    // Voltage selectors: DCDC1 = 3.3 V, DCDC3 = 1.8 V, ALDO1/2/3 = 3.3 V.
+    if (!updateReg(axp228::kRegDcdc1V, 0x1fu, 0x11u)) return false;
     if (!updateReg(axp228::kRegDcdc3V, axp228::kDcdc3Mask, axp228::kDcdc3Sel1800mV)) return false;
     if (!updateReg(axp228::kRegAldo1V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;
     if (!updateReg(axp228::kRegAldo2V, axp228::kAldoMask, axp228::kAldoSel3300mV)) return false;

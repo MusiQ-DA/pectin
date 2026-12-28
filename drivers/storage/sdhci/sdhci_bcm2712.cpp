@@ -890,6 +890,12 @@ CardDetect detect_card() noexcept {
         /* The uConsole carrier has no usable BCM2712 SD_CDET_N path; always probe the slot. */
         use_cd = 0;
     }
+    if (!use_cd) {
+        /* Mirror Linux's broken-cd/non-removable path: force SDCD_N_TEST_EN and
+         * SDCD_N_TEST_LEV=0 in SDIO_CFG_CTRL so the controller sees a card. */
+        const uint32_t ctrl = g_ctl.mmio.rd32(kCfgBase + 0x0u);
+        g_ctl.mmio.wr32(kCfgBase + 0x0u, (ctrl & ~(1u << 30)) | (1u << 31));
+    }
     g_ctl.cd_enabled = (use_cd != 0);
 
     const bool pulled_up = configure_cd_pin();
