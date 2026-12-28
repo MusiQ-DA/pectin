@@ -2758,10 +2758,11 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     d.edid_len = 0u;
     mem_zero(&d.edid_mode, sizeof(d.edid_mode));
 
-    // Clear the framebuffer before the DSI DMA starts scanning it.
-    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) g_uconsole_fb.as<uint32_t>()[i] = 0xffffffffu;
-    cpu_cache_clean_inv(g_uconsole_fb.as<uint8_t>(), frame_bytes);
+    // Fill the framebuffer white before the DSI DMA starts scanning it.
+    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
+    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
     platform::dsb_sy();
+    uconsole::debug_log_hex("fb: px0", reinterpret_cast<volatile uint32_t *>(d.fb_pixels)[0]);
     uconsole_display::debug_blink(1u);
     if (!uconsole_display::init(g_uconsole_fb.phys, stride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");
@@ -2814,6 +2815,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     klog("[pectin:uconsole] display backend registered: %ux%u mfb=%u\n",
          timing.width, timing.height, d.mfb_instance ? 1u : 0u);
     uconsole::debug_log(d.mfb_instance ? "display: mfb ok" : "display: mfb failed");
+    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
+    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
+    platform::dsb_sy();
+    uconsole::debug_log("display: white refilled");
     return d.mfb_instance != nullptr || g_boot_fb != nullptr;
 }
 

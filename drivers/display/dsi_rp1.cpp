@@ -521,6 +521,8 @@ void debug_blink(uint32_t count) noexcept {
 
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     if (!g.ready) return false;
+    static bool logged = false;
+    if (!logged) { logged = true; uconsole::debug_log("dsi: present called"); }
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
     const uint64_t addr = platform::phys_to_rp1_dma(fb_phys);
