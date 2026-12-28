@@ -23,6 +23,7 @@
 #include "platform.hpp"
 #include "storage_props.hpp"
 #include "vma2_kpi.hpp"
+#include "uconsole.hpp"
 #include "block_io.hpp"
 #include "request.hpp"
 #include "vc_mailbox.hpp"
@@ -884,6 +885,10 @@ bool configure_cd_pin() noexcept {
 CardDetect detect_card() noexcept {
     int use_cd = 1;
     kpi_PE_parse_boot_argn("pectin_sdhci_cd", &use_cd, sizeof(use_cd));
+    if (uconsole::present()) {
+        /* The uConsole carrier has no usable BCM2712 SD_CDET_N path; always probe the slot. */
+        use_cd = 0;
+    }
     g_ctl.cd_enabled = (use_cd != 0);
 
     const bool pulled_up = configure_cd_pin();

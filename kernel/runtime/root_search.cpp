@@ -105,8 +105,8 @@ void discover_board() {
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
     nvram::register_controller();
-    sdhci::register_service();
     (void)uconsole::init();
+    sdhci::register_service();
     nvme::register_nvme();
     start_addon();
 }
