@@ -247,6 +247,56 @@ void logPanelRead(const char *label, uint8_t reg) noexcept {
     }
 }
 
+bool hostInit() noexcept;
+
+/* Reset the panel and read its DCS ID while it is still asleep. */
+bool probePanel(panel_cwu50::Variant variant, uint8_t &id) noexcept {
+    if (panel_cwu50::resetPinCycled(variant)) {
+        configureOutputPin(uconsole::kPanelResetPin, true);
+        setPinLevel(uconsole::kPanelResetPin, false);
+        delayMs(panel_cwu50::kResetPulseMs);
+        setPinLevel(uconsole::kPanelResetPin, true);
+        delayMs(panel_cwu50::kResetHoldMs);
+    }
+    /* Follow panel-cwu50: SLPOUT starts the charge pumps, so it must not
+     * precede the power setup in the init table. */
+    setLpCommands(false);
+    (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
+    delayMs(panel_cwu50::kIdReadWaitMs);
+    return dcsRead(dsi::kPanelIdRegister, &id, 1u);
+}
+
+/* Log every word that differs from the working Linux state. */
+void logDifferences(const char *label, const MmioRegion &region, uint32_t first,
+                    const uint32_t *expected, uint32_t count) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t offset = first + 4u * i;
+        const uint32_t value = region.rd32(offset);
+        if (value == expected[i]) continue;
+        logHex(label, offset);
+        logHex("  value", value);
+    }
+}
+
+void logEnvironment() noexcept {
+    // Captured on the reference unit under Linux 7.1.4 with the panel lit.
+    static constexpr uint32_t kMipiCfg[] = {
+        0u, 0u, 0u, 0u, 0x100000u, 0u, 0u, 0u, 0u, 0u, 0u, 2u, 0u, 0u, 0x4d495049u, 1u, 7u, 6u, 0u, 0u, 3u, 0u,
+    };
+    static constexpr uint32_t kClocks[] = {
+        0u, 0u, 1u, 0u, 1u, 2u, 1u, 0u, 4u, 0u, 1u, 0u, 1u, 0u, 0u, 0u,
+    };
+    logDifferences("env: mipi", g.cfg, 0u, kMipiCfg, sizeof(kMipiCfg) / sizeof(kMipiCfg[0]));
+    logDifferences("env: clk", g.clocks, 0u, kClocks, sizeof(kClocks) / sizeof(kClocks[0]));
+    logHex("env: pwrup", g.host.rd32(dsi::kDsiPwrUp));
+    logHex("env: phyrstz", g.host.rd32(dsi::kDsiPhyRstz));
+    logHex("env: mode", g.host.rd32(dsi::kDsiModeCfg));
+    logHex("env: rio out", g.rio.rd32(uconsole::kRioOut));
+    logHex("env: rio oe", g.rio.rd32(uconsole::kRioOe));
+    logHex("env: rio in", g.rio.rd32(uconsole::kRioIn));
+    logHex("env: pad volt", g.pads.rd32(0u));
+}
+
 bool panelInit() noexcept {
     configureInputPin(uconsole::kPanelResetPin);
     delayUs(100u);
@@ -257,33 +307,33 @@ bool panelInit() noexcept {
          variant == panel_cwu50::Variant::old_panel ? "old" : "new");
     uconsole::debug_log(pin_high ? "dsi: id pin high (old)" : "dsi: id pin low (new)");
 
-    if (panel_cwu50::resetPinCycled(variant)) {
-        configureOutputPin(uconsole::kPanelResetPin, true);
-        setPinLevel(uconsole::kPanelResetPin, false);
-        delayMs(panel_cwu50::kResetPulseMs);
-        logHex("dsi: rstlo", readPin(uconsole::kPanelResetPin) ? 1u : 0u);
-        setPinLevel(uconsole::kPanelResetPin, true);
-        delayMs(panel_cwu50::kResetHoldMs);
-        logHex("dsi: rsthi", readPin(uconsole::kPanelResetPin) ? 1u : 0u);
-        logHex("gpio: pad8", g.pads.rd32(uconsole::kPadOff(uconsole::kPanelResetPin)));
-        logHex("gpio: ctrl8", g.control.rd32(uconsole::kGpioCtrlOff(uconsole::kPanelResetPin)));
-        logHex("gpio: pad9", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
+    uint8_t id = 0u;
+    bool replied = probePanel(variant, id);
+    logHex("panel: id first", replied ? id : 0xffffffffu);
+    if (!replied) {
+        /* Bring-up experiment: find which step brings the panel to life. */
+        uconsole::debug_log_rails();
+        delayMs(1000u);
+        replied = probePanel(variant, id);
+        logHex("panel: id wait", replied ? id : 0xffffffffu);
     }
-
-    /* Follow panel-cwu50: the panel stays asleep until its table is loaded.
-     * SLPOUT starts the charge pumps, so it must not precede the power setup. */
-    setLpCommands(false);
-    (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
-    delayMs(panel_cwu50::kIdReadWaitMs);
-    uint8_t id[3]{};
-    if (dcsRead(dsi::kPanelIdRegister, id, sizeof(id))) {
-        logHex("panel: id", id[0] | (static_cast<uint32_t>(id[1]) << 8) |
-                                (static_cast<uint32_t>(id[2]) << 16));
-        if (panel_cwu50::variantFromId(id[0]) == panel_cwu50::Variant::new_panel)
-            variant = panel_cwu50::Variant::new_panel;
-    } else {
-        uconsole::debug_log("panel: id no reply");
+    if (!replied) {
+        const bool cycled = uconsole::cycle_panel_rail();
+        uconsole::debug_log(cycled ? "panel: aldo2 cycled" : "panel: aldo2 cycle failed");
+        replied = probePanel(variant, id);
+        logHex("panel: id aldo2", replied ? id : 0xffffffffu);
     }
+    if (!replied) {
+        g.host.wr32(dsi::kDsiLpclkCtrl, 2u);
+        g.host.wr32(dsi::kDsiPwrUp, 0u);
+        g.host.wr32(dsi::kDsiPhyRstz, 0u);
+        delayMs(20u);
+        const bool restarted = hostInit();
+        replied = restarted && probePanel(variant, id);
+        logHex("panel: id host", replied ? id : 0xffffffffu);
+    }
+    if (replied && panel_cwu50::variantFromId(id) == panel_cwu50::Variant::new_panel)
+        variant = panel_cwu50::Variant::new_panel;
     uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "panel: new table" : "panel: old table");
 
     size_t count = 0u;
@@ -304,7 +354,7 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
-    /* DCS power mode: 0x9c means awake with the display on. */
+    /* DCS power mode: the working panel reads 0x18 or 0x1c. */
     logPanelRead("panel: pwr", 0x0au);
     logHex("dsi: intst1", g.host.rd32(dsi::kDsiIntSt1));
     return true;
@@ -436,6 +486,7 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     }
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
+    logEnvironment();
     setupOutputPins();
     configureClocks();
     uconsole::debug_log("dsi: clocks ok");
@@ -463,8 +514,6 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.host.wr32(dsi::kDsiCmdModeCfg, 0u);
     g.host.wr32(dsi::kDsiModeCfg, 0u);
     dmaStart(fb_phys, stride_bytes);
-    logHex("dsi: vid2", g.host.rd32(dsi::kDsiVidModeCfg));
-    logHex("dsi: mode2", g.host.rd32(dsi::kDsiModeCfg));
     logHex("dma: ctrl", g.dma.rd32(dsi::kDmaControl));
     logHex("dma: status", g.dma.rd32(dsi::kDmaStatus));
     logHex("dma: addrhi", g.dma.rd32(dsi::kDmaAddrHigh));
@@ -473,14 +522,6 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     logHex("dsi: intst0", g.host.rd32(dsi::kDsiIntSt0));
     logHex("dsi: intst1", g.host.rd32(dsi::kDsiIntSt1));
     logHex("dsi: cmdst2", g.host.rd32(dsi::kDsiCmdPktStatus));
-    logHex("dsi: lpclk", g.host.rd32(dsi::kDsiLpclkCtrl));
-    logHex("dsi: phyrstz", g.host.rd32(dsi::kDsiPhyRstz));
-    logHex("dsi: tst0", g.host.rd32(dsi::kDsiPhyTstCtrl0));
-    logHex("dsi: tmr_lp", g.host.rd32(dsi::kDsiPhyTmrLpclkCfg));
-    logHex("dsi: tmr", g.host.rd32(dsi::kDsiPhyTmrCfg));
-    logHex("dsi: vpkt", g.host.rd32(dsi::kDsiVidPktSize));
-    logHex("dsi: vhsa", g.host.rd32(dsi::kDsiVidHsaTime));
-    logHex("dsi: vhact", g.host.rd32(dsi::kDsiVidVactiveLines));
     logHex("dma: irqflags", g.dma.rd32(dsi::kDmaIrqFlags));
     applyBacklight(uconsole::kBacklightMaxLevel);
     g.ready = true;

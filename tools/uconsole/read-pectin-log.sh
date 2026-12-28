@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read the Pectin bring-up diagnostic log written to the unallocated gap near
-# the end of the microSD card (LBA total_blocks - 64, 2 KiB).
+# the end of the microSD card (LBA total_blocks - 64, 4 KiB).
 #
 # Usage: ./read-pectin-log.sh [--disk diskN]
 
@@ -30,7 +30,7 @@ lba=$(( total - 64 ))
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 sudo -v
-sudo dd if="/dev/r$DISK" of="$tmp" bs=512 skip="$lba" count=4
+sudo dd if="/dev/r$DISK" of="$tmp" bs=512 skip="$lba" count=8
 echo "--- Pectin SD debug log (disk $DISK, LBA $lba) ---"
 tr -d '\0' < "$tmp"
 echo "--- end ---"

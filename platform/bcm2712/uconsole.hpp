@@ -101,12 +101,17 @@ bool read_pek(bool &press, bool &release) noexcept;
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;
 
-/* Bring-up diagnostic log: appends to a 2 KiB in-memory buffer and writes it to
+/* Bring-up diagnostic log: appends to a 4 KiB in-memory buffer and writes it to
  * the unallocated gap near the end of the startup SD card (visible from a Mac
  * with read-pectin-log.sh even when the panel and UART are unavailable). */
 void debug_log(const char *text) noexcept;
 void debug_flush() noexcept;
 void debug_log_hex(const char *label, uint32_t value) noexcept;
 void signal_stage(uint32_t blinks) noexcept;
+
+/* Bring-up diagnostics: log the live AXP228 rail registers, and power-cycle the
+ * panel-only ALDO2 rail (disp-vcc). */
+void debug_log_rails() noexcept;
+bool cycle_panel_rail() noexcept;
 
 }  // namespace pectin::uconsole
