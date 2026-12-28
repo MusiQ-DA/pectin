@@ -185,13 +185,22 @@ bool enableRails() noexcept {
     return true;
 }
 
+// The status bits stay set until a one is written to them. Clear only what was seen, so that an
+// edge that comes in between is kept for the next time.
+bool takeLatched(uint8_t reg, uint8_t mask, uint8_t &seen) noexcept {
+    if (!readReg(reg, seen)) return false;
+    seen &= mask;
+    return !seen || writeReg(reg, seen);
+}
+
 void enablePek() noexcept {
     // Enable PEK short/long (IRQ3 bits 0/1) and falling/rising edges (IRQ5 bits 5/6).
     (void)updateReg(axp228::kRegIrq3En, 0x03u, 0x03u);
     (void)updateReg(axp228::kRegIrq5En, 0x60u, 0x60u);
-    uint8_t discard = 0u;
-    (void)readReg(axp228::kRegIrq3State, discard);
-    (void)readReg(axp228::kRegIrq5State, discard);
+    // Forget the press that switched the board on.
+    uint8_t irq3 = 0u, irq5 = 0u;
+    (void)takeLatched(axp228::kRegIrq3State, axp228::kIrq3Pek, irq3);
+    (void)takeLatched(axp228::kRegIrq5State, axp228::kIrq5Pek, irq5);
 }
 
 }  // namespace
@@ -245,29 +254,6 @@ void debug_flush() noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }
 
-void signal_stage(uint32_t blinks) noexcept {
-    if (!g.present || !g.lock || !blinks) return;
-    /* Use the AXP228 CHGLED pin (the uConsole charge LED) as a visible stage
-     * indicator: bit3=0 selects manual control, bits5:4 11=sink on / 00=Hi-Z. */
-    uint8_t saved = 0u;
-    if (!readReg(axp228::kRegOffCtrl, saved)) return;
-    const uint8_t on = static_cast<uint8_t>((saved & ~0x38u) | 0x30u);
-    const uint8_t off = static_cast<uint8_t>(saved & ~0x38u);
-    for (uint32_t cycle = 0; cycle < 3u; ++cycle) {
-        for (uint32_t i = 0; i < blinks; ++i) {
-            (void)writeReg(axp228::kRegOffCtrl, on);
-            kpi_IOSleep(220u);
-            (void)writeReg(axp228::kRegOffCtrl, off);
-            kpi_IOSleep(220u);
-        }
-        if (cycle + 1u < 3u) {
-            (void)writeReg(axp228::kRegOffCtrl, off);
-            kpi_IOSleep(1500u);
-        }
-    }
-    (void)writeReg(axp228::kRegOffCtrl, saved);
-}
-
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {
@@ -314,6 +300,7 @@ bool init() noexcept {
     g.chip_id = chip;
     klog("[pectin:uconsole] AXP228 detected (chip id 0x%02x); reserving GPIOs 0-3,8-11\n", chip);
     debug_log("uconsole: AXP probe ok");
+    debug_log_hex("uconsole: chip id", chip);
     // AXP IRQ on GPIO2: plain GPIO input with pull-up, no output driver.
     configurePin(kIrqPin);
     platform::dsb_sy();
@@ -383,8 +370,14 @@ bool read_pek(bool &press, bool &release) noexcept {
     press = false;
     release = false;
     if (!g.present) return false;
+    // The AXP228 holds its interrupt line low while an event is pending. Reading the bus takes most
+    // of a millisecond, so do that every time only then. The line is unproven, hence the slow look.
+    static uint32_t quiet = 0u;
+    if (((g.rio.rd32(kRioIn) >> kIrqPin) & 1u) && ++quiet < 10u) return true;
+    quiet = 0u;
     uint8_t irq3 = 0u, irq5 = 0u;
-    if (!readReg(axp228::kRegIrq3State, irq3) || !readReg(axp228::kRegIrq5State, irq5)) return false;
+    if (!takeLatched(axp228::kRegIrq3State, axp228::kIrq3Pek, irq3) ||
+        !takeLatched(axp228::kRegIrq5State, axp228::kIrq5Pek, irq5)) return false;
     const auto edges = axp228::decodePek(irq3, irq5);
     press = edges.press;
     release = edges.release;
@@ -405,7 +398,12 @@ void enable_speaker() noexcept {
 
 bool power_off() noexcept {
     if (!g.present) return false;
-    return updateReg(axp228::kRegOffCtrl, axp228::kOffCtrlPowerOff, axp228::kOffCtrlPowerOff);
+    for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+        if (updateReg(axp228::kRegOffCtrl, axp228::kOffCtrlPowerOff, axp228::kOffCtrlPowerOff)) return true;
+        kpi_IOSleep(10u);
+    }
+    klog("[pectin:uconsole] AXP228 did not take the power-off request\n");
+    return false;
 }
 
 }  // namespace pectin::uconsole

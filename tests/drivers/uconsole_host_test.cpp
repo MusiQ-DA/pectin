@@ -239,6 +239,7 @@ void test_axp_decode() {
 
     const auto pek = axp228::decodePek(axp228::kIrqPekShort, axp228::kIrqPekFalling | axp228::kIrqPekRising);
     assert(pek.press && pek.release && pek.short_press && !pek.long_press);
+    assert(axp228::kIrq3Pek == 0x03 && axp228::kIrq5Pek == 0x60);
     assert(axp228::powerOffValue(0x05) == 0x85);
     assert(axp228::enableBits(0x01, axp228::kOut1Uconsole) == 0xcb);
     assert(axp228::kOut1Uconsole == 0xcb);

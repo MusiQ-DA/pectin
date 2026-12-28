@@ -19,7 +19,6 @@
 #include "vma2_kpi.hpp"
 #include "uconsole.hpp"
 #include "power_plane.hpp"
-#include "nvme_bcm2712.hpp"
 
 namespace pectin::pwrbtn {
 namespace {
@@ -103,7 +102,8 @@ bool svc_handleStart(void *self, IOService *provider) noexcept {
 
 void svc_systemWillShutdown(void *self, uint32_t specifier) noexcept {
     if (g.axp && specifier == power::will_power_off) {
-        if (nvme::is_online()) power::wait_storage_shutdown(5000u);
+        // The kernel gives all services 30 s. A drive may take more than 5 s.
+        power::wait_storage_shutdown(12000u);
         klog("[pectin:power] uConsole power-off via AXP228 OFF_CTRL\n");
         (void)uconsole::power_off();
         kpi_IOSleep(500u);

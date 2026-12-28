@@ -112,6 +112,5 @@ void debug_log_hex(const char *label, uint32_t value) noexcept;
 /* Bring-up trace of the display hand-over: uptime in ms, a label and two
  * values. Stops after a fixed number of events to keep the start of the log. */
 void debug_event(const char *label, uint32_t a, uint32_t b) noexcept;
-void signal_stage(uint32_t blinks) noexcept;
 
 }  // namespace pectin::uconsole

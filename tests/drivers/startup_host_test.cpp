@@ -101,9 +101,6 @@ void nvstore::init() noexcept { record("store"); }
 // Boards other than the uConsole: probed, never present.
 bool uconsole::init() noexcept { record("uconsole"); return false; }
 void uconsole::debug_flush() noexcept {}
-void uconsole::signal_stage(uint32_t) noexcept {}
-bool sdhci::is_online() noexcept { return true; }
-uint32_t sdhci::diag_code() noexcept { return 0u; }
 bool led::start() noexcept { return record("led"); }
 bool rtc::register_rtc() noexcept { return record("rtc"); }
 bool nvram::register_controller() noexcept { return record("nvram"); }

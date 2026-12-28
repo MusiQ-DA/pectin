@@ -196,7 +196,6 @@ struct Controller {
     bool monitor_started;
     bool irq_enabled;
     bool cd_pending;
-    uint32_t diag_code;
     uint32_t wait_mask;
     uint32_t wait_chan;
     uint32_t cd_chan;
@@ -1008,7 +1007,6 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     udelay(25000u);
 
     if (!reset_lines(0x01u)) {
-        g_ctl.diag_code = 3u;
         klog("[pectin:sd] SW_RESET_ALL failed\n");
         return false;
     }
@@ -1021,12 +1019,11 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     g_ctl.mmio.wr32(kRegIntSigEn, (g_ctl.irq_enabled && g_ctl.cd_enabled) ? kIntCdBits : 0u);
     g_ctl.mmio.wr32(command::interrupt, 0xFFFFFFFFu);
 
-    if (!set_clock(400000u)) { g_ctl.diag_code = 4u; return false; }
+    if (!set_clock(400000u)) return false;
 
     uint32_t resp[4] = {};
     if (!send_cmd(0u, 0u, kRespNone, nullptr)) {
         g_cmd0_failed = true;
-        g_ctl.diag_code = 5u;
         klog("[pectin:sd] CMD0 failed\n");
         return false;
     }
@@ -1065,7 +1062,6 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     }
     const uint64_t acmd_ms = (now_usec() - acmd_t0) / 1000ULL;
     if (!ready) {
-        g_ctl.diag_code = 6u;
         g_no_card_response = !v2 && cmd55_fail == attempts;
         klog("[pectin:sd] ACMD41 timeout after %llu ms (%u tries, CMD55 fail=%u ACMD41 fail=%u, v2=%d ocr=0x%08x) "
              "-> card not usable\n",
@@ -1082,7 +1078,6 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
             g_ctl.uhs_1v8 = true;
             klog("[pectin:sd] CMD11 1.8V UHS-I signaling switch OK! (ocr=0x%08x)\n", ocr);
         } else {
-            g_ctl.diag_code = 8u;
             klog("[pectin:sd] CMD11 1.8V switch failed -> retrying clean 3.3V init\n");
             return false;
         }
@@ -1090,7 +1085,6 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
 
     if (!pass_budget_ok("CMD2")) return false;
     if (!send_cmd(2u, 0u, kResp136, resp)) {
-        g_ctl.diag_code = 7u;
         klog("[pectin:sd] CMD2 failed\n");
         return false;
     }
@@ -1099,14 +1093,12 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     for (uint32_t i = 0; i < 4u; ++i) g_ctl.cid[i] = resp[i];
 
     if (!send_cmd(3u, 0u, kResp48, resp)) {
-        g_ctl.diag_code = 7u;
         klog("[pectin:sd] CMD3 failed\n");
         return false;
     }
     g_ctl.rca = resp[0] & 0xFFFF0000u;
 
     if (!send_cmd(9u, g_ctl.rca, kResp136, resp)) {
-        g_ctl.diag_code = 7u;
         klog("[pectin:sd] CMD9 failed\n");
         return false;
     }
@@ -1116,7 +1108,6 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     g_ctl.block_count = g_ctl.capacity_bytes / kBlockSize;
 
     if (!send_cmd(7u, g_ctl.rca, kResp48Busy, resp)) {
-        g_ctl.diag_code = 7u;
         klog("[pectin:sd] CMD7 failed\n");
         return false;
     }
@@ -1144,14 +1135,14 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
         g_ctl.speed_class = ssr[8];
     }
 
-    if (!pass_budget_ok("bus speed switch")) { g_ctl.diag_code = 9u; return false; }
+    if (!pass_budget_ok("bus speed switch")) return false;
     int max_mhz = 200;
     kpi_PE_parse_boot_argn("pectin_sdhci_mhz", &max_mhz, sizeof(max_mhz));
     if (g_ctl.speed_limit && (max_mhz <= 0 || unsigned(max_mhz) > g_ctl.speed_limit)) max_mhz = int(g_ctl.speed_limit);
     CardBus port;
     const auto selected = bus::negotiate(port, g_ctl.uhs_1v8, max_mhz);
     if (selected.name) g_ctl.mode_name = selected.name;
-    if (!selected.mhz) { g_ctl.diag_code = 9u; return false; }
+    if (!selected.mhz) return false;
     g_ctl.active_mhz = selected.mhz;
 
     g_ctl.read_only = false;
@@ -1883,7 +1874,6 @@ static void hotplug_monitor_thread(void *) {
 
 bool register_service() noexcept {
     if (g_ctl.hw_ready) return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE);
-    g_ctl.diag_code = 1u;
     int enable = 1;
     if (kpi_PE_parse_boot_argn("pectin_sdhci", &enable, sizeof(enable)) && enable == 0) {
         klog("[pectin:sd] disabled (pectin_sdhci=0)\n");
@@ -1912,7 +1902,6 @@ bool register_service() noexcept {
     ensure_reader_nodes();
 
     kpi_IOLockLock(g_ctl.lock);
-    g_ctl.diag_code = 2u;
     const bool ok = init_card_locked(false);
     if (!ok) {
         power_off_slot_locked();
@@ -1951,7 +1940,7 @@ bool register_service() noexcept {
     }
     g_ctl.is_root_card = true;
     klog("[pectin:sd] card holds the startup partition -> publishing now (root candidate)\n");
-    if (!publish_block_device()) { g_ctl.diag_code = 10u; return false; }
+    if (!publish_block_device()) return false;
     return true;
 }
 
@@ -2090,7 +2079,6 @@ void root_device_resolved() noexcept {
 }
 
 bool is_online() noexcept { return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE); }
-uint32_t diag_code() noexcept { return g_ctl.diag_code; }
 
 using storage::RawDiskRef;
 

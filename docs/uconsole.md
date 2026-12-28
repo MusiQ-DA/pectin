@@ -219,7 +219,7 @@ Linux AXP20x drivers):
 | `0x33` | charge control 1: enable, target voltage, constant charge current |
 | `0x36` | PEK timing (startup/shutdown masks; leave firmware defaults) |
 | `0x40`–`0x45` | IRQ enable 1–6 |
-| `0x48`–`0x4d` | IRQ status 1–6 (read to acknowledge) |
+| `0x48`–`0x4d` | IRQ status 1–6 (write a one to acknowledge) |
 | `0x78`/`0x79` | battery voltage, 12-bit, 1.1 mV/LSB |
 | `0x7a`/`0x7b` | charge current, 12-bit, 1 mA/LSB |
 | `0x7c`/`0x7d` | discharge current, 12-bit, 1 mA/LSB |
@@ -268,9 +268,9 @@ keyboard events, statistics) plus two input backends:
 - **BCM2712 backend**: existing `PWR_GPIO` reader/timer/IRQ path (unchanged).
 - **AXP228 backend**: route GPIO2 through the RP1 GPIO bank-0 interrupt/MSI
   mechanism (same building block as `header::Interrupts`), wake a worker,
-  read AXP IRQ status registers `0x48`–`0x4d` to acknowledge, decode the
-  PEK falling/rising edge bits (`AXP22X_IRQ_PEK_FAL_EDGE` in IRQ4 bit 5 and
-  `PEK_RIS_EDGE` in IRQ4 bit 6), and feed press/release into the existing
+  read AXP IRQ status registers `0x48`–`0x4d`, write the set bits back to acknowledge, decode the
+  PEK falling/rising edge bits (`AXP22X_IRQ_PEK_FAL_EDGE` in IRQ5 bit 5 and
+  `PEK_RIS_EDGE` in IRQ5 bit 6), and feed press/release into the existing
   debouncer. Do not do I²C in the ISR.
 - Keep the hardware PEK long-press shutdown behavior (AXP itself cuts power on
   a long hold) intact; do not rewrite `0x36` unless a documented need arises.

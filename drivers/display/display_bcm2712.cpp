@@ -2804,7 +2804,6 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     d.edid_len = 0u;
     mem_zero(&d.edid_mode, sizeof(d.edid_mode));
 
-    uconsole_display::debug_blink(1u);
     const uint64_t shown = turned ? g_composer.buffers[g_composer.outputs.front()].phys : g_uconsole_fb.phys;
     if (!uconsole_display::init(shown, kPanelStride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");

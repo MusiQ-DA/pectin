@@ -103,6 +103,8 @@ inline constexpr uint8_t kIrqPekFalling = 1u << 5;
 inline constexpr uint8_t kIrqPekRising = 1u << 6;
 inline constexpr uint8_t kIrqPekShort = 1u << 1; /* IRQ3 state (0x4a) */
 inline constexpr uint8_t kIrqPekLong = 1u << 0;  /* IRQ3 state (0x4a) */
+inline constexpr uint8_t kIrq3Pek = kIrqPekShort | kIrqPekLong;
+inline constexpr uint8_t kIrq5Pek = kIrqPekFalling | kIrqPekRising;
 
 /* ---- Regulator output enable bits --------------------------------------- */
 namespace out1 {

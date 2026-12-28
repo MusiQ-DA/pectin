@@ -1889,7 +1889,8 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
 
     if (!kpi_IOService_attach(prov, ctrl_parent)) return false;
     kpi_IOService_start(prov, ctrl_parent);
-    if (!power::join(prov)) klog("[pectin:nvme] not in the power plane: no shutdown notification\n");
+    if (power::join(prov)) power::expect_storage_shutdown();
+    else klog("[pectin:nvme] not in the power plane: no shutdown notification\n");
     if (!kpi_IOService_attach(blk, prov)) return false;
     kpi_IOService_start(blk, prov);
     kpi_IOService_registerService(blk, 0u);
