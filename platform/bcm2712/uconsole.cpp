@@ -209,8 +209,20 @@ void debug_flush() noexcept {
 }
 
 void signal_stage(uint32_t blinks) noexcept {
-    if (!g.present) return;
-    uconsole_display::debug_blink(blinks);
+    if (!g.present || !g.lock || !blinks) return;
+    /* Use the AXP228 CHGLED pin (the uConsole charge LED) as a visible stage
+     * indicator: bit3=0 selects manual control, bits5:4 11=sink on / 00=Hi-Z. */
+    uint8_t saved = 0u;
+    if (!readReg(axp228::kRegOffCtrl, saved)) return;
+    const uint8_t on = static_cast<uint8_t>((saved & ~0x38u) | 0x30u);
+    const uint8_t off = static_cast<uint8_t>(saved & ~0x38u);
+    for (uint32_t i = 0; i < blinks; ++i) {
+        (void)writeReg(axp228::kRegOffCtrl, on);
+        kpi_IOSleep(250u);
+        (void)writeReg(axp228::kRegOffCtrl, off);
+        kpi_IOSleep(250u);
+    }
+    (void)writeReg(axp228::kRegOffCtrl, saved);
 }
 
 bool present() noexcept { return g.present; }
