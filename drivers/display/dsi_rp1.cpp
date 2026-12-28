@@ -241,7 +241,8 @@ bool panelInit() noexcept {
     configureInputPin(uconsole::kPanelResetPin);
     delayUs(100u);
     const bool pin_high = readPin(uconsole::kPanelResetPin);
-    auto variant = pin_high ? panel_cwu50::Variant::old_panel : panel_cwu50::Variant::new_panel;
+    /* Bring-up test: try the new-panel table even though the ID pin reads high. */
+    auto variant = panel_cwu50::Variant::new_panel;
     klog("[pectin:uconsole] panel ID pin %s -> assuming %s panel\n",
          pin_high ? "high" : "low",
          variant == panel_cwu50::Variant::old_panel ? "old" : "new");
@@ -260,8 +261,8 @@ bool panelInit() noexcept {
         logHex("gpio: pad9", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
     }
 
-    /* Test LP command mode with the full init sequence and BIST. */
-    setLpCommands(true);
+    /* Linux uses HS command mode. */
+    setLpCommands(false);
     (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
     if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
     delayMs(panel_cwu50::kSlpOutWaitMs);
@@ -277,7 +278,7 @@ bool panelInit() noexcept {
              variant == panel_cwu50::Variant::old_panel ? "old" : "new");
         uconsole::debug_log("dsi: panel id read failed");
     }
-    uconsole::debug_log("dsi: panel lp init");
+    uconsole::debug_log("dsi: panel new/hs init");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
@@ -293,10 +294,6 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
-    /* Bring-up diagnostic: request JD9365 auto BIST pattern (0x4A=0x35). */
-    (void)dcsWrite(0x4Au, 0x35u, true);
-    delayMs(50u);
-    uconsole::debug_log("dsi: bist requested");
     logHex("dsi: clkmgr", g.host.rd32(dsi::kDsiClkMgrCfg));
     logHex("dsi: vidcfg", g.host.rd32(dsi::kDsiVidModeCfg));
     logHex("dsi: tocnt", g.host.rd32(dsi::kDsiToCntCfg));
