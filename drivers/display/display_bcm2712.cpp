@@ -2704,10 +2704,13 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     if (g_boot_fb) return true;
     const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
     const uint32_t frame_bytes = stride * panel_cwu50::kHeight;
+    uconsole::debug_log("display: register enter");
     if (!g_uconsole_fb.valid() && !g_uconsole_fb.alloc(frame_bytes, 65536u)) {
         klog("[pectin:uconsole] display framebuffer allocation failed (%u bytes)\n", frame_bytes);
+        uconsole::debug_log("display: fb alloc failed");
         return false;
     }
+    uconsole::debug_log("display: fb ok");
     auto &d = g_primary;
     mem_zero(&d, sizeof(d));
     d.fb = {g_uconsole_fb.phys, panel_cwu50::kWidth, panel_cwu50::kHeight, stride, frame_bytes, 0u};
@@ -2762,8 +2765,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     uconsole_display::debug_blink(1u);
     if (!uconsole_display::init(g_uconsole_fb.phys, stride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");
+        uconsole::debug_log("display: dsi init failed");
         return false;
     }
+    uconsole::debug_log("display: dsi init ok");
 
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources) return false;
@@ -2808,6 +2813,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     }
     klog("[pectin:uconsole] display backend registered: %ux%u mfb=%u\n",
          timing.width, timing.height, d.mfb_instance ? 1u : 0u);
+    uconsole::debug_log(d.mfb_instance ? "display: mfb ok" : "display: mfb failed");
     return d.mfb_instance != nullptr || g_boot_fb != nullptr;
 }
 

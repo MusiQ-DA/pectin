@@ -101,4 +101,9 @@ bool read_pek(bool &press, bool &release) noexcept;
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;
 
+/* Bring-up diagnostic log: appends to a 2 KiB in-memory buffer and writes it to
+ * the unallocated gap near the end of the startup SD card (visible from a Mac
+ * with read-pectin-log.sh even when the panel and UART are unavailable). */
+void debug_log(const char *text) noexcept;
+
 }  // namespace pectin::uconsole

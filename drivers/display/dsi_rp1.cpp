@@ -375,22 +375,28 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     }
     if (!mapBlocks()) {
         klog("[pectin:uconsole] RP1 DSI/GPIO blocks unavailable\n");
+        uconsole::debug_log("dsi: map failed");
         return false;
     }
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
     setupOutputPins();
     configureClocks();
+    uconsole::debug_log("dsi: clocks ok");
     if (!hostInit()) {
         klog("[pectin:uconsole] DSI host init failed\n");
+        uconsole::debug_log("dsi: host init failed");
         debug_blink(3u);
         return false;
     }
+    uconsole::debug_log("dsi: host init ok");
     if (!panelInit()) {
         klog("[pectin:uconsole] panel init failed\n");
+        uconsole::debug_log("dsi: panel init failed");
         debug_blink(5u);
         return false;
     }
+    uconsole::debug_log("dsi: panel init ok");
 
     // Switch to video mode and start the DMA scanout.
     const uint32_t vid_mode = dsi::kDsiVidModeBurst |
@@ -403,6 +409,7 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     dmaStart(fb_phys, stride_bytes);
     applyBacklight(uconsole::kBacklightDefaultLevel);
     g.ready = true;
+    uconsole::debug_log("dsi: dma ok");
     klog("[pectin:uconsole] DSI panel online: %ux%u stride=%u fb=0x%llx, backlight=%u\n",
          panel_cwu50::kWidth, panel_cwu50::kHeight, stride_bytes,
          static_cast<unsigned long long>(fb_phys), uconsole::kBacklightDefaultLevel);

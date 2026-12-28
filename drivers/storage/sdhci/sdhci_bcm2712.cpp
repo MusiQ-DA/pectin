@@ -2103,6 +2103,18 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *data
     return raw_io(ref, lba, n, nullptr, data);
 }
 
+bool debug_write(const void *data, uint32_t bytes) noexcept {
+    if (!data || !bytes || (bytes % kBlockSize) || bytes > 4096u || !g_ctl.lock) return false;
+    RawDiskRef ref{};
+    {
+        platform::ScopedIoLock guard(g_ctl.lock);
+        const auto generation = __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE);
+        if (!live_card(generation) || g_ctl.block_count < 64u) return false;
+        ref = {0, generation, kBlockSize, g_ctl.block_count, 0, 0};
+    }
+    return raw_io(ref, ref.total_blocks - 64u, bytes / kBlockSize, nullptr, data);
+}
+
 bool raw_sync_cache(const RawDiskRef &ref) noexcept {
     // No write cache is enabled. Both transfer paths wait for data inhibit to clear.
     if (!g_ctl.lock) return false;

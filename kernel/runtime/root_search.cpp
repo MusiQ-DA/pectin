@@ -100,13 +100,13 @@ void discover_board() {
     klog("[pectin:platform] initializing board and storage\n");
     mbox::init();
     sysinfo::publish();
-    (void)uconsole::init();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
     nvram::register_controller();
     sdhci::register_service();
+    (void)uconsole::init();
     nvme::register_nvme();
     start_addon();
 }

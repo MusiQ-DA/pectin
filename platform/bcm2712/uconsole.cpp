@@ -16,6 +16,7 @@
 #include "rp1.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "sdhci_bcm2712.hpp"
 
 namespace pectin::uconsole {
 namespace {
@@ -41,8 +42,24 @@ struct State {
     BatterySnapshot battery{};
 };
 State g{};
+char g_log[2048]{};
+uint32_t g_log_len = 0u;
 
 void bus_delay(uint32_t us) noexcept { udelay(us); }
+
+void log_append(const char *text) noexcept {
+    if (!text) return;
+    uint32_t len = 0u;
+    while (text[len]) ++len;
+    if (g_log_len + len + 2u >= sizeof(g_log)) {
+        mem_zero(g_log, sizeof(g_log));
+        g_log_len = 0u;
+    }
+    mem_copy(g_log + g_log_len, text, len);
+    g_log_len += len;
+    g_log[g_log_len++] = '\n';
+    g_log[g_log_len] = 0;
+}
 uint64_t bus_now() noexcept { return now_usec(); }
 
 struct Rp1Bus {
@@ -180,6 +197,12 @@ void enablePek() noexcept {
 
 }  // namespace
 
+void debug_log(const char *text) noexcept {
+    log_append(text);
+    klog("[pectin:uconsole] %s\n", text ? text : "");
+    (void)sdhci::debug_write(g_log, sizeof(g_log));
+}
+
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {
@@ -192,13 +215,15 @@ bool init() noexcept {
         return false;
     }
 
+    debug_log("uconsole: init start");
     mbox::Telemetry tel{};
     mbox::query_telemetry(tel);
-    if (!isCm5(tel.board_rev)) return false;
+    if (!isCm5(tel.board_rev)) { debug_log("uconsole: not CM5"); return false; }
 
     g.lock = kpi_IOLockAlloc();
     if (!g.lock || !configureBus()) {
         klog("[pectin:uconsole] RP1 GPIO bank 0 unavailable\n");
+        debug_log("uconsole: GPIO map failed");
         restorePins();
         return false;
     }
@@ -215,6 +240,7 @@ bool init() noexcept {
     if (!ok) {
         klog("[pectin:uconsole] AXP228 not found at 0x%02x; leaving GPIO0/1 untouched\n",
              kAxpI2cAddress);
+        debug_log("uconsole: AXP probe failed");
         restorePins();
         return false;
     }
@@ -222,6 +248,7 @@ bool init() noexcept {
     g.present = true;
     g.chip_id = chip;
     klog("[pectin:uconsole] AXP228 detected (chip id 0x%02x); reserving GPIOs 0-3,8-11\n", chip);
+    debug_log("uconsole: AXP probe ok");
     // AXP IRQ on GPIO2: plain GPIO input with pull-up, no output driver.
     configurePin(kIrqPin);
     platform::dsb_sy();
@@ -230,8 +257,10 @@ bool init() noexcept {
     g.rails_enabled = enableRails();
     if (!g.rails_enabled) {
         klog("[pectin:uconsole] warning: AXP228 rail setup did not complete\n");
+        debug_log("uconsole: rails failed");
     } else {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
+        debug_log("uconsole: rails ok");
     }
     (void)refresh_battery();
     (void)kpi_IOCreateThread(batteryWorker, nullptr);
