@@ -148,6 +148,7 @@ void brightness::start() noexcept { record("brightness"); }
 void dwc2_host::init() noexcept { record("usb"); }
 void sdhci::root_device_resolved() noexcept { record("release sd"); }
 void hdmi_audio::register_device() noexcept { record("audio"); }
+void rp1_audio::init() noexcept {}
 bool cam::init() noexcept { return record("camera"); }
 }
 
