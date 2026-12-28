@@ -232,6 +232,289 @@ void cancel() {
     CHECK(e.service() == 2 && e.result(1).status == Status::Aborted && e.idle(1));
 }
 
+constexpr uint32_t kStreamDma = 0x8000u;
+
+Target isochronous(uint8_t endpoint, uint16_t max_packet) {
+    return {7, endpoint, max_packet, Speed::Full, Type::Isochronous, 2, 2};
+}
+
+uint32_t start_of(Model &m, Engine &e, uint32_t microframe) {
+    m.sof(microframe & 0x3fffu);
+    return e.service();
+}
+
+uint32_t position(Model &m, unsigned ch) { return (m.r[hcsplt(ch)] >> 14) & 3u; }
+uint32_t size(Model &m, unsigned ch) { return m.r[hctsiz(ch)] & 0x7ffffu; }
+
+void stream_setup() {
+    Model m; Engine e(m); setup(m, e);
+    auto fast = isochronous(1, 192); fast.speed = Speed::High; fast.hub = 0;
+    CHECK(!e.openStream(0, 7, fast, false, kStreamDma));
+    CHECK(!e.openStream(0, 7, isochronous(1, 0), false, kStreamDma));
+    CHECK(!e.openStream(0, 7, isochronous(1, 1024), false, kStreamDma));
+    CHECK(!e.openStream(0, 7, isochronous(1, 192), false, kStreamDma + 2));
+    CHECK(e.openStream(0, 7, isochronous(1, 192), false, kStreamDma));
+    CHECK(!e.idle(7) && !e.start(7, interrupt()));
+    CHECK(!e.openStream(1, 7, isochronous(2, 192), true, kStreamDma));
+    CHECK(!(m.r[kGintmsk] & kIntSof)); // an open stream without frames costs nothing
+    CHECK(!e.arm(0, 10, 193));
+    CHECK(e.arm(0, 10, 192) && !e.arm(0, 10, 192));
+    CHECK(!e.arm(0, 10 + kFrameSlots, 192)); // same slot
+    CHECK(!e.resizeStream(0, 96));
+    CHECK(m.r[kGintmsk] & kIntSof);
+    e.closeStream(0);
+    CHECK(e.idle(7));
+    start_of(m, e, 0);
+    CHECK(!(m.r[kGintmsk] & kIntSof));
+}
+
+void stream_out() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(0, 7, isochronous(1, 1023), false, kStreamDma));
+
+    // One start-split, no complete-split.
+    CHECK(e.arm(0, 10, 188));
+    unsigned before = m.launches;
+    start_of(m, e, 79); start_of(m, e, 80);
+    CHECK(m.launches == before);
+    start_of(m, e, 81);
+    CHECK(m.launches == before + 1 && position(m, 7) == 3 && size(m, 7) == 188);
+    CHECK(!(m.r[hcchar(7)] & kCharOddFrame)); // for microframe 2
+    CHECK(m.r[hcdma(7)] == kStreamDma + Engine::frameOffset(10));
+    CHECK(!e.take(0, 10, f));
+    m.r[kHfnum] = 82;
+    CHECK(halted(m, e, 7, kChTransferDone) == 0);
+    CHECK(m.launches == before + 1);
+    CHECK(e.take(0, 10, f) && f.status == Status::Done && f.actual == 188 && f.microframe == 82);
+    CHECK(!e.take(0, 10, f));
+
+    // 1,023 bytes: six parts in microframes 0 to 5.
+    CHECK(e.arm(0, 11, 1023));
+    start_of(m, e, 87);
+    for (uint32_t part = 0; part < 6; ++part) {
+        CHECK(position(m, 7) == (part == 0 ? 2u : part == 5 ? 1u : 0u));
+        CHECK(size(m, 7) == (part == 5 ? 83u : 188u));
+        CHECK(m.r[hcdma(7)] == kStreamDma + Engine::frameOffset(11) + part * 188);
+        CHECK(!!(m.r[hcchar(7)] & kCharOddFrame) == !!(part & 1));
+        CHECK(!(m.r[hcsplt(7)] & kSplitComplete));
+        m.r[kHfnum] = 88 + part;
+        CHECK(halted(m, e, 7, kChTransferDone | kChAck) == 0);
+    }
+    CHECK(e.take(0, 11, f) && f.status == Status::Done && f.actual == 1023);
+
+    // 192 bytes, 48 kHz stereo: begin and end.
+    CHECK(e.arm(0, 12, 192));
+    start_of(m, e, 97);
+    CHECK(position(m, 7) == 2 && size(m, 7) == 188);
+    m.r[kHfnum] = 98; halted(m, e, 7, kChTransferDone);
+    CHECK(position(m, 7) == 1 && size(m, 7) == 4);
+    m.r[kHfnum] = 99; halted(m, e, 7, kChTransferDone);
+    CHECK(e.take(0, 12, f) && f.status == Status::Done && f.actual == 192);
+
+    // An empty packet still goes out.
+    CHECK(e.arm(0, 13, 0));
+    start_of(m, e, 105);
+    CHECK(position(m, 7) == 3 && size(m, 7) == 0);
+    m.r[kHfnum] = 106; halted(m, e, 7, kChTransferDone);
+    CHECK(e.take(0, 13, f) && f.status == Status::Done && f.actual == 0);
+}
+
+void stream_in() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(1, 6, isochronous(2, 200), true, kStreamDma));
+    CHECK(e.arm(1, 20, 0));
+    start_of(m, e, 159);
+    CHECK((m.r[hcchar(6)] & (1u << 15)) && !(m.r[hcsplt(6)] & kSplitComplete));
+    m.r[kHfnum] = 160;
+    unsigned before = m.launches;
+    halted(m, e, 6, kChAck);
+    start_of(m, e, 160);
+    CHECK(m.launches == before);
+    start_of(m, e, 161); // for microframe 2
+    CHECK(m.launches == before + 1 && (m.r[hcsplt(6)] & kSplitComplete) && size(m, 6) == 200);
+    m.r[kHfnum] = 162; halted(m, e, 6, kChNyet);
+    CHECK(m.launches == before + 2);
+    m.r[kHfnum] = 163; halted(m, e, 6, kChTransferDone | kChAck, 200 - 188, 0, Pid::Setup); // MDATA
+    CHECK(m.launches == before + 3);
+    CHECK(m.r[hcdma(6)] == kStreamDma + Engine::frameOffset(20) + kPartStride);
+    m.r[kHfnum] = 164; halted(m, e, 6, kChTransferDone | kChAck, 200 - 4, 0, Pid::Data0);
+    CHECK(e.take(1, 20, f) && f.status == Status::Done && f.actual == 192);
+    CHECK(f.parts == 2 && f.part[0] == 188 && f.part[1] == 4);
+
+    // The hub never has it: stop inside the frame.
+    CHECK(e.arm(1, 21, 0));
+    start_of(m, e, 167);
+    m.r[kHfnum] = 168; halted(m, e, 6, kChAck);
+    start_of(m, e, 169);
+    uint32_t u = 170;
+    while (!e.take(1, 21, f)) {
+        CHECK(u < 176);
+        m.r[kHfnum] = u++;
+        halted(m, e, 6, kChNyet);
+    }
+    CHECK(f.status == Status::Error);
+
+    const struct { uint32_t why; Status status; } errors[] = {
+        {kChXactError, Status::Error}, {kChBabble, Status::Babble},
+        {kChAhbError, Status::BusError}, {kChFrameOverrun, Status::Missed}};
+    uint32_t frame = 22;
+    for (const auto &x : errors) {
+        CHECK(e.arm(1, frame, 0));
+        start_of(m, e, frame * 8 - 1);
+        m.r[kHfnum] = frame * 8;
+        halted(m, e, 6, x.why);
+        CHECK(e.take(1, frame, f) && f.status == x.status && (f.why & x.why)); // never retried
+        ++frame;
+    }
+}
+
+void stream_missed() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(0, 7, isochronous(1, 192), false, kStreamDma));
+    CHECK(e.arm(0, 10, 192) && e.arm(0, 11, 192) && e.arm(0, 12, 192));
+    // Interrupts come back too late for two parts in frame 10.
+    unsigned before = m.launches;
+    start_of(m, e, 84);
+    CHECK(m.launches == before && e.take(0, 10, f) && f.status == Status::Missed);
+    // The second part of frame 11 misses its microframe.
+    start_of(m, e, 89);
+    m.r[kHfnum] = 91; halted(m, e, 7, kChTransferDone);
+    CHECK(m.launches == before + 1);
+    CHECK(e.take(0, 11, f) && f.status == Status::Missed);
+    // Frame 12 passes without any interrupt.
+    CHECK(!e.take(0, 12, f));
+    m.r[kHfnum] = 110; e.expire(0, 12);
+    CHECK(e.take(0, 12, f) && f.status == Status::Missed);
+    // Later frames are fine.
+    CHECK(e.arm(0, 14, 100));
+    start_of(m, e, 113); m.r[kHfnum] = 114; halted(m, e, 7, kChTransferDone);
+    CHECK(e.take(0, 14, f) && f.status == Status::Done);
+
+    // A transaction that never halts is disabled, and the stream recovers.
+    CHECK(e.arm(0, 15, 100));
+    start_of(m, e, 121);
+    start_of(m, e, 131);
+    CHECK((m.r[hcchar(7)] & kCharDisable) && e.take(0, 15, f) && f.status == Status::Missed);
+    CHECK(!e.arm(0, 17, 100));
+    halted(m, e, 7, 0);
+    CHECK(e.arm(0, 17, 100));
+
+    // An IN complete-split does not leak into the next frame.
+    CHECK(e.openStream(1, 6, isochronous(2, 100), true, 0x10000));
+    CHECK(e.arm(1, 30, 0));
+    start_of(m, e, 239); m.r[kHfnum] = 240; halted(m, e, 6, kChAck);
+    start_of(m, e, 248);
+    CHECK(e.take(1, 30, f) && f.status == Status::Missed);
+}
+
+void stream_abort() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(0, 7, isochronous(1, 192), false, kStreamDma));
+    CHECK(e.arm(0, 10, 192) && e.arm(0, 11, 192));
+    e.stopStream(0); // nothing on the bus
+    CHECK(e.quiet(0) && e.slotState(0, 10) == SlotState::Free);
+    start_of(m, e, 81);
+    CHECK(!(m.r[kGintmsk] & kIntSof));
+
+    CHECK(e.arm(0, 12, 192) && e.arm(0, 13, 192));
+    start_of(m, e, 97);
+    e.stopStream(0); // mid-packet
+    CHECK(!e.quiet(0) && (m.r[hcchar(7)] & kCharDisable));
+    const unsigned before = m.launches;
+    m.r[kHfnum] = 98; halted(m, e, 7, 0);
+    CHECK(e.quiet(0) && m.launches == before && !e.take(0, 12, f) && !e.take(0, 13, f));
+
+    CHECK(e.arm(0, 14, 192));
+    start_of(m, e, 113);
+    e.stopStream(0);
+    e.dropStream(0); // the channel never halted
+    CHECK(e.quiet(0));
+    e.closeStream(0);
+    CHECK(e.idle(7) && e.start(7, control(true, Pid::Data1, 8)));
+}
+
+void stream_wrap() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(0, 7, isochronous(1, 192), false, kStreamDma));
+    // Frame 2047 is the last one before HFNUM wraps; 2048 is the first after it.
+    CHECK(e.arm(0, 2047, 100) && e.arm(0, 2048, 100));
+    for (uint32_t frame : {2047u, 2048u}) {
+        const unsigned before = m.launches;
+        start_of(m, e, frame * 8 + 1);
+        CHECK(m.launches == before + 1);
+        m.r[kHfnum] = (frame * 8 + 2) & 0x3fffu; halted(m, e, 7, kChTransferDone);
+        CHECK(e.take(0, frame, f) && f.status == Status::Done);
+    }
+    // An IN packet for the frame after the wrap starts in the microframe before it.
+    CHECK(e.openStream(1, 6, isochronous(2, 100), true, 0x10000) && e.arm(1, 4096, 0));
+    const unsigned before = m.launches;
+    start_of(m, e, 0x3fff);
+    CHECK(m.launches == before + 1 && !(m.r[hcchar(6)] & kCharOddFrame));
+
+    FrameClock clock;
+    uint64_t us = 5'000'000, last = clock.extend(100, us);
+    CHECK((last & 0x3fff) == 100);
+    uint64_t count = last;
+    for (uint64_t step : {1u, 8u, 5000u, 8000u, 16000u, 16384u, 50000u, 800000u}) {
+        count += step; us += step * 125;
+        CHECK(clock.extend(uint32_t(count & 0x3fff), us) == count);
+    }
+    // Clocks that disagree a little around the wrap do not add or lose one.
+    count = (count | 0x3fff); us += 125000;
+    const uint64_t a = clock.extend(0x3fff, us), b = clock.extend(0, us + 1);
+    CHECK(b == a + 1);
+    CHECK(clock.extend(3, us + 1000) == a + 4);
+    // A port reset restarts the counter. The number still goes up.
+    const uint64_t reset = clock.extend(0, us + 2000);
+    CHECK(reset > a && (reset & 0x3fff) == 0);
+}
+
+void stream_shares_the_bus() {
+    Model m; Engine e(m); setup(m, e);
+    FrameResult f;
+    CHECK(e.openStream(0, 7, isochronous(1, 192), false, kStreamDma));
+    CHECK(e.openStream(1, 6, isochronous(2, 100), true, 0x10000));
+    CHECK(e.start(0, interrupt()));
+    CHECK(e.arm(0, 1, 192) && e.arm(1, 1, 0));
+    unsigned before = m.launches;
+    start_of(m, e, 7); // the IN packet and the keyboard, both for microframe 0
+    CHECK(m.launches == before + 2);
+    m.r[kHfnum] = 8;
+    CHECK(halted(m, e, 0, kChAck, 8, 1) == 0);
+    halted(m, e, 6, kChAck);
+    start_of(m, e, 8);
+    CHECK(m.launches == before + 2);
+    start_of(m, e, 9); // microframe 2: both complete-splits and the OUT packet
+    CHECK(m.launches == before + 5);
+    CHECK((m.r[hcsplt(0)] & kSplitComplete) && (m.r[hcsplt(6)] & kSplitComplete));
+    CHECK(position(m, 7) == 2);
+    m.r[kHfnum] = 10;
+    // All three halt at once. Only the interrupt endpoint is reported.
+    m.r[kGintsts] = kIntHostMode;
+    m.halt(0, kChTransferDone | kChAck, 3, 0);
+    m.halt(6, kChTransferDone | kChAck, 4, 0);
+    m.halt(7, kChTransferDone, 0, 0);
+    m.r[kHaint] = 0xc1;
+    CHECK(e.service() == 1);
+    CHECK(e.result(0).status == Status::Done && e.result(0).actual == 5);
+    CHECK(e.take(1, 1, f) && f.actual == 96);
+    CHECK(position(m, 7) == 1);
+    m.r[kHfnum] = 11; halted(m, e, 7, kChTransferDone);
+    CHECK(e.take(0, 1, f) && f.status == Status::Done);
+
+    // The worker is called once a frame while frames are queued.
+    CHECK(e.arm(0, 6, 192));
+    e.takeTick();
+    unsigned ticks = 0;
+    for (uint32_t u = 22; u < 46; ++u) { start_of(m, e, u); ticks += e.takeTick(); }
+    CHECK(ticks == 3);
+}
+
 } // namespace
 
 int main() {
@@ -240,5 +523,12 @@ int main() {
     split_control();
     split_interrupt();
     cancel();
+    stream_setup();
+    stream_out();
+    stream_in();
+    stream_missed();
+    stream_abort();
+    stream_wrap();
+    stream_shares_the_bus();
     std::puts("dwc2 host tests: OK");
 }
