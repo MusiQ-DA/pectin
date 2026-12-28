@@ -530,6 +530,12 @@ bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
         logHex("dsi: present lo", static_cast<uint32_t>(fb_phys));
         logHex("dsi: present hi", static_cast<uint32_t>(fb_phys >> 32));
         logHex("dsi: present str", stride_bytes);
+        logHex("gpio: c8now", g.control.rd32(uconsole::kGpioCtrlOff(uconsole::kPanelResetPin)));
+        logHex("gpio: p8now", g.pads.rd32(uconsole::kPadOff(uconsole::kPanelResetPin)));
+        logHex("gpio: c9now", g.control.rd32(uconsole::kGpioCtrlOff(uconsole::kBacklightPin)));
+        logHex("gpio: p9now", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
+        logHex("gpio: rionow", g.rio.rd32(uconsole::kRioOut));
+        logHex("gpio: oenow", g.rio.rd32(uconsole::kRioOe));
     }
     /* Bring-up test: keep scanning the white diagnostic framebuffer instead of
      * switching to the compositor buffer. */
