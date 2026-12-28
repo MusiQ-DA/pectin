@@ -93,6 +93,7 @@ else
     rdev="/dev/r$BOOT_PART"
     diskutil unmountDisk "/dev/$DISK" >/dev/null 2>&1 || true
     sudo dd if="$rdev" of="$img" bs=4m
+    sudo chown "$(id -u):$(id -g)" "$img"
     mcopy -o -i "$img" "$RUNTIME/BOOT/kernel_2712.img" ::/
     for f in "$RUNTIME/BOOT"/bcm2712*.dtb "$RUNTIME/BOOT/armstub8-2712.bin"; do
         mcopy -o -i "$img" "$f" ::/
