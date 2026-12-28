@@ -124,7 +124,7 @@ There are two panel variants (old and new). **This uConsole has the old
 panel** (Linux logs `Detected old panel type`, drives GPIO8 as an active-low
 reset output, and cycles it before init). Linux detects the variant by reading
 GPIO8 as an input at probe time and can confirm it by reading DCS register
-`0x04` after `SLPOUT` (`0x39` = new panel). Only the old panel needs the reset
+`0x04` before `SLPOUT` (`0x39` = new panel). Only the old panel needs the reset
 pin cycled as an output. Keep support for both tables; default to the old
 panel sequence for this unit and verify the DCS read on hardware.
 
@@ -565,8 +565,8 @@ register reference:
    - ensure AXP228 rails `ALDO2`/`DCDC3` are on;
    - configure GPIO8 according to panel variant detection; for the old panel
      cycle reset (active-low) and release;
-   - `0x35` TE on (VBLANK mode), `0x11` SLPOUT, wait ~120 ms;
-   - write `0xE0` = 0x00, read `0x04` (3 bytes): `buf[0] == 0x39` selects the
+   - `0x35` TE on (VBLANK mode), wait 120 ms with the panel still asleep;
+   - read `0x04` (3 bytes): `buf[0] == 0x39` selects the
      new panel init table, otherwise the old table;
    - send the selected init table (register/value pairs), `0x11` again, wait
      ~120 ms, `0x29` display on, wait ~20 ms;

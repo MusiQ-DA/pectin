@@ -3,7 +3,7 @@
  *
  * The reference uConsole has the old panel variant (confirmed by Linux's
  * panel-cwu50 driver). Variant selection is confirmed by reading DCS register
- * 0x04 after SLPOUT (0x39 = new panel). Timing and delays follow the
+ * 0x04 while the panel is still asleep (0x39 = new panel). Timing and delays follow the
  * ClockworkPi panel reference.
  */
 
@@ -24,6 +24,7 @@ inline constexpr uint32_t kRotation = 90u;
 
 inline constexpr uint32_t kResetPulseMs = 10u;
 inline constexpr uint32_t kResetHoldMs = 5u;
+inline constexpr uint32_t kIdReadWaitMs = 120u;
 inline constexpr uint32_t kSlpOutWaitMs = 120u;
 inline constexpr uint32_t kDisplayOnWaitMs = 20u;
 
@@ -47,12 +48,12 @@ inline constexpr const DcsWrite *initSequence(Variant v, size_t &count) noexcept
     return kOldPanelInit;
 }
 
-/* Check that an initialisation table is well formed (only 1- or 2-byte DCS
- * writes). Useful for host tests and build-time sanity checks. */
+/* Check that an initialisation table is well formed (only delays and
+ * 1- or 2-byte DCS writes). Useful for host tests and build-time sanity checks. */
 inline constexpr bool validSequence(const DcsWrite *seq, size_t count) noexcept {
     if (!seq && count) return false;
     for (size_t i = 0; i < count; ++i) {
-        if (seq[i].len != 1u && seq[i].len != 2u) return false;
+        if (seq[i].len > 2u) return false;
     }
     return true;
 }

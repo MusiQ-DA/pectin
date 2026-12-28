@@ -317,7 +317,7 @@ void test_panel() {
     const auto *old_seq = panel_cwu50::initSequence(panel_cwu50::Variant::old_panel, old_count);
     const auto *new_seq = panel_cwu50::initSequence(panel_cwu50::Variant::new_panel, new_count);
     assert(old_seq && new_seq);
-    assert(old_count == 211u && new_count == 214u);
+    assert(old_count == 211u && new_count == 193u);
     assert(panel_cwu50::validSequence(old_seq, old_count));
     assert(panel_cwu50::validSequence(new_seq, new_count));
     // First and last entries of the old sequence are the vendor E1/E3 and
@@ -325,9 +325,12 @@ void test_panel() {
     assert(old_seq[0].cmd == 0xe1u && old_seq[0].data == 0x93u);
     assert(old_seq[old_count - 1u].cmd == 0xe7u && old_seq[old_count - 1u].data == 0x02u);
     // The new sequence ends with SLPOUT, display on and TE on.
-    assert(new_seq[new_count - 3u].cmd == 0x11u && new_seq[new_count - 3u].len == 1u);
-    assert(new_seq[new_count - 2u].cmd == 0x29u && new_seq[new_count - 2u].len == 1u);
-    assert(new_seq[new_count - 1u].cmd == 0x35u && new_seq[new_count - 1u].data == 0x00u);
+    // SLPOUT and DISPON are each followed by the reference delay, then TE on.
+    assert(new_seq[new_count - 5u].cmd == 0x11u && new_seq[new_count - 5u].len == 1u);
+    assert(new_seq[new_count - 4u].len == 0u && new_seq[new_count - 4u].data == 200u);
+    assert(new_seq[new_count - 3u].cmd == 0x29u && new_seq[new_count - 3u].len == 1u);
+    assert(new_seq[new_count - 2u].len == 0u && new_seq[new_count - 2u].data == 100u);
+    assert(new_seq[new_count - 1u].cmd == 0x35u && new_seq[new_count - 1u].len == 2u);
 }
 
 void test_backlight() {

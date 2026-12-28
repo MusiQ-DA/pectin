@@ -237,12 +237,21 @@ bool dcsRead(uint8_t cmd, uint8_t *buf, size_t len) noexcept {
     return i >= len;
 }
 
+void logPanelRead(const char *label, uint8_t reg) noexcept {
+    uint8_t value = 0u;
+    if (dcsRead(reg, &value, 1u)) {
+        logHex(label, value);
+    } else {
+        uconsole::debug_log(label);
+        uconsole::debug_log("  no reply");
+    }
+}
+
 bool panelInit() noexcept {
     configureInputPin(uconsole::kPanelResetPin);
     delayUs(100u);
     const bool pin_high = readPin(uconsole::kPanelResetPin);
-    /* Bring-up test: try the new-panel table even though the ID pin reads high. */
-    auto variant = panel_cwu50::Variant::new_panel;
+    auto variant = pin_high ? panel_cwu50::Variant::old_panel : panel_cwu50::Variant::new_panel;
     klog("[pectin:uconsole] panel ID pin %s -> assuming %s panel\n",
          pin_high ? "high" : "low",
          variant == panel_cwu50::Variant::old_panel ? "old" : "new");
@@ -261,28 +270,29 @@ bool panelInit() noexcept {
         logHex("gpio: pad9", g.pads.rd32(uconsole::kPadOff(uconsole::kBacklightPin)));
     }
 
-    /* Linux uses HS command mode. */
+    /* Follow panel-cwu50: the panel stays asleep until its table is loaded.
+     * SLPOUT starts the charge pumps, so it must not precede the power setup. */
     setLpCommands(false);
     (void)dcsWrite(dsi::kDcsSetTearOn, 0x00u, true);
-    if (!dcsWrite(dsi::kDcsSlpOut, 0u, false)) return false;
-    delayMs(panel_cwu50::kSlpOutWaitMs);
-    (void)dcsWrite(0xE0u, 0x00u, true);
+    delayMs(panel_cwu50::kIdReadWaitMs);
     uint8_t id[3]{};
     if (dcsRead(dsi::kPanelIdRegister, id, sizeof(id))) {
-        klog("[pectin:uconsole] panel DCS id %02x %02x %02x -> %s panel\n", id[0], id[1], id[2],
-             panel_cwu50::variantFromId(id[0]) == panel_cwu50::Variant::new_panel ? "new" : "old");
-        variant = panel_cwu50::variantFromId(id[0]);
-        uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "dsi: panel new" : "dsi: panel old");
+        logHex("panel: id", id[0] | (static_cast<uint32_t>(id[1]) << 8) |
+                                (static_cast<uint32_t>(id[2]) << 16));
+        if (panel_cwu50::variantFromId(id[0]) == panel_cwu50::Variant::new_panel)
+            variant = panel_cwu50::Variant::new_panel;
     } else {
-        klog("[pectin:uconsole] panel DCS id read failed; keeping %s panel\n",
-             variant == panel_cwu50::Variant::old_panel ? "old" : "new");
-        uconsole::debug_log("dsi: panel id read failed");
+        uconsole::debug_log("panel: id no reply");
     }
-    uconsole::debug_log("dsi: panel new/hs init");
+    uconsole::debug_log(variant == panel_cwu50::Variant::new_panel ? "panel: new table" : "panel: old table");
 
     size_t count = 0u;
     const auto *seq = panel_cwu50::initSequence(variant, count);
     for (size_t i = 0; i < count; ++i) {
+        if (!seq[i].len) {
+            delayMs(seq[i].data);
+            continue;
+        }
         if (!dcsWrite(seq[i].cmd, seq[i].data, seq[i].len == 2u)) {
             klog("[pectin:uconsole] panel init failed at entry %u (cmd 0x%02x)\n",
                  static_cast<unsigned>(i), seq[i].cmd);
@@ -294,13 +304,9 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
-    logHex("dsi: clkmgr", g.host.rd32(dsi::kDsiClkMgrCfg));
-    logHex("dsi: vidcfg", g.host.rd32(dsi::kDsiVidModeCfg));
-    logHex("dsi: tocnt", g.host.rd32(dsi::kDsiToCntCfg));
-    logHex("dsi: lpcmd", g.host.rd32(dsi::kDsiDpiLpCmdTim));
-    logHex("dsi: pck", g.host.rd32(dsi::kDsiPckhdlCfg));
-    logHex("dsi: phyif", g.host.rd32(dsi::kDsiPhyIfCfg));
-    logHex("dsi: genhdr", g.host.rd32(dsi::kDsiGenHdr));
+    /* DCS power mode: 0x9c means awake with the display on. */
+    logPanelRead("panel: pwr", 0x0au);
+    logHex("dsi: intst1", g.host.rd32(dsi::kDsiIntSt1));
     return true;
 }
 
@@ -397,9 +403,7 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
      * write is what starts the scanout. */
     g.dma.wr32(dsi::kDmaControl, d.control);
     platform::dsb_sy();
-    /* Bring-up test: use the CPU physical address directly through inbound
-     * window 2 (covers the low 2 GiB) instead of the window-4 bus offset. */
-    const uint64_t addr = phys;
+    const uint64_t addr = platform::phys_to_rp1_dma(phys);
     logHex("fb: phys", static_cast<uint32_t>(phys));
     logHex("fb: dma", static_cast<uint32_t>(addr));
     logHex("fb: dmahi", static_cast<uint32_t>(addr >> 32));
