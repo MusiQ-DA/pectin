@@ -252,25 +252,6 @@ void signal_stage(uint32_t blinks) noexcept {
     (void)writeReg(axp228::kRegOffCtrl, saved);
 }
 
-void debug_log_rails() noexcept {
-    static constexpr uint8_t kRegs[] = {0x00u, 0x01u, 0x10u, 0x12u, 0x13u, 0x1cu,
-                                        0x21u, 0x23u, 0x29u, 0x32u, 0x80u};
-    for (const uint8_t reg : kRegs) {
-        uint8_t value = 0u;
-        const bool ok = readReg(reg, value);
-        debug_log_hex(ok ? "axp" : "axp read failed", (static_cast<uint32_t>(reg) << 8) | value);
-    }
-}
-
-bool cycle_panel_rail() noexcept {
-    if (!g.present) return false;
-    if (!updateReg(axp228::kRegPwrOutCtrl1, axp228::out1::kAldo2, 0u)) return false;
-    kpi_IOSleep(500u);
-    const bool on = updateReg(axp228::kRegPwrOutCtrl1, axp228::out1::kAldo2, axp228::out1::kAldo2);
-    kpi_IOSleep(50u);
-    return on;
-}
-
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {

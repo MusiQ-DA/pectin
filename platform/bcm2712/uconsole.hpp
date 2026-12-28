@@ -109,9 +109,4 @@ void debug_flush() noexcept;
 void debug_log_hex(const char *label, uint32_t value) noexcept;
 void signal_stage(uint32_t blinks) noexcept;
 
-/* Bring-up diagnostics: log the live AXP228 rail registers, and power-cycle the
- * panel-only ALDO2 rail (disp-vcc). */
-void debug_log_rails() noexcept;
-bool cycle_panel_rail() noexcept;
-
 }  // namespace pectin::uconsole

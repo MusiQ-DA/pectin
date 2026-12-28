@@ -564,7 +564,9 @@ register reference:
    long packets; support readback for panel ID):
    - ensure AXP228 rails `ALDO2`/`DCDC3` are on;
    - configure GPIO8 according to panel variant detection; for the old panel
-     cycle reset (active-low) and release;
+     cycle reset (active-low) and release. Hold the clock lane in LP-11
+     (`LPCLK_CTRL` = 0) across the reset: a cold panel ignores every command
+     when the HS clock is already running;
    - `0x35` TE on (VBLANK mode), wait 120 ms with the panel still asleep;
    - read `0x04` (3 bytes): `buf[0] == 0x39` selects the
      new panel init table, otherwise the old table;

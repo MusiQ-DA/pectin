@@ -22,6 +22,7 @@ inline constexpr uint32_t kWidth = kTiming.width;
 inline constexpr uint32_t kHeight = kTiming.height;
 inline constexpr uint32_t kRotation = 90u;
 
+inline constexpr uint32_t kClockStopMs = 20u;
 inline constexpr uint32_t kResetPulseMs = 10u;
 inline constexpr uint32_t kResetHoldMs = 5u;
 inline constexpr uint32_t kIdReadWaitMs = 120u;
