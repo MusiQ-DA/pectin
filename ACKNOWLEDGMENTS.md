@@ -30,7 +30,15 @@ The driver for BCM2712’s internal USB 2.0 controller ([dwc2.hpp](drivers/usb/d
 
 ## uConsole display
 
+**ClockworkPi’s `cwu50` panel driver** is the source of the two tables in [panel_cwu50_init.hpp](drivers/display/panel_cwu50_init.hpp): the registers, values, order and delays that start the panel. They were transcribed from `panel-cwu50.c` in [ClockworkPi’s kernel patch](https://github.com/clockworkpi/uConsole/blob/0e9fc3fd29c8c2d089ee92582068a6374a514cde/Code/patch/cm4/20230630/0001-patch-cm4.patch) (SHA-256 `78835d70ce913d30ced05c2204de953f83b88d5d027d6b77650e8c84988d5452`), which is marked `GPL-2.0+`. The tables were reformatted. The code that sends them is Pectin’s own. **The MIT license does not cover these tables.** Whether they can be part of an MIT-licensed release is not settled.
+
+The panel’s timing and start order ([panel_cwu50.hpp](drivers/display/panel_cwu50.hpp)) and the levels and pulse lengths of the backlight ([backlight_ocp8178.hpp](drivers/display/backlight_ocp8178.hpp)) follow ClockworkPi’s `panel-cwu50.c` and `ocp8178_bl.c` in the same patch. The DSI host, D-PHY and DMA setup ([dsi_rp1_regs.hpp](drivers/display/dsi_rp1_regs.hpp)) follows the registers, values and order of [`rp1-dsi`](https://github.com/raspberrypi/linux/tree/rpi-6.12.y/drivers/gpu/drm/rp1/rp1-dsi) in Raspberry Pi’s Linux kernel, and the memory priority of the display that of its [`pcie-brcmstb`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pci/controller/pcie-brcmstb.c). Both are under the GPL.
+
 The composition for the uConsole's panel ([writeback.hpp](drivers/display/writeback.hpp)) is an independent implementation. The registers of the MOP and the HVS and the order of the writes were checked against the `vc4` driver in [Raspberry Pi’s Linux kernel](https://github.com/raspberrypi/linux/tree/rpi-6.12.y/drivers/gpu/drm/vc4). No code was copied.
+
+## uConsole power
+
+The registers and scaling of the AXP228 ([axp228_regs.hpp](drivers/power/axp228_regs.hpp)) were checked against the `axp20x` drivers in [Raspberry Pi’s Linux kernel](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/linux/mfd/axp20x.h), and the charge LED setting against ClockworkPi’s changes to them in the patch above. No code was copied.
 
 ## uConsole audio
 

@@ -1,36 +1,45 @@
 # ClockworkPi uConsole (CM5) notes and Debian/Ubuntu backup tools
 
-This fork is a place to prepare **Pectin on the ClockworkPi uConsole with a
-Raspberry Pi Compute Module 5**. Upstream Pectin does not support the uConsole
-yet. This directory contains the safety tools for the Debian/Ubuntu NVMe installation
+This fork runs **Pectin on the ClockworkPi uConsole with a Raspberry Pi Compute
+Module 5**. Upstream Pectin does not support the uConsole. This directory contains the safety tools for the Debian/Ubuntu NVMe installation
 that is currently on the device, plus the findings from investigating the port.
 
 ## Status of uConsole support
 
-Upstream `Cosmo/pectin` supports Raspberry Pi 5, Compute Module 5 on the CM5 IO
-Board and Raspberry Pi 500/500+. The uConsole uses a CM5, but its carrier board
-adds hardware that Pectin does not drive:
+The built-in display, keyboard, trackball, brightness, battery, power button, speakers, headphone jack, USB audio and
+Wi-Fi work. The design, the choices and the open points are in [docs/uconsole.md](../../docs/uconsole.md).
 
-| uConsole part | Linux description | Pectin today |
-| --- | --- | --- |
-| Internal display | 5.0" 720x1280 JD9365 / `cwu50` panel, rotated 90°, 4-lane MIPI DSI on RP1 DSI1, burst video mode; reset on RP1 GPIO8; OCP8178 backlight on RP1 GPIO9 | **No driver.** Pectin's display driver only drives the BCM2712 HDMI outputs. There is no RP1 DSI host/panel driver. |
-| AXP228 PMIC | Bit-banged I²C on RP1 GPIO0 (SDA) / GPIO1 (SCL), IRQ on GPIO2. Regulators, battery gauge, ADC, power button | **No driver.** Rails come up from the PMIC defaults, so the board may boot, but battery status, charging and clean power-off are missing. |
-| Audio | RP1 I²S on GPIO12/13, AW8110 speaker amp (PA_EN GPIO11, HP_DET GPIO10), headphone jack | **No driver.** Pectin currently has HDMI audio only. |
-| Keyboard, trackball | USB HID devices behind the onboard MCU | Expected to work with Pectin's Apple USB driver; needs testing. |
-| Wi-Fi / Bluetooth | CM5 wireless module (CYW43455), if fitted | Pectin already drives CYW43455 on the Pi 5; needs testing on the CM5. |
-| NVMe | PCIe x1 on the uConsole CM5 adapter | Pectin's NVMe driver works with controllers that accept 4 KiB memory pages. |
+## Update an installation
 
-Reference Linux support lives in
-[yota9/uconsole-cm5](https://github.com/yota9/uconsole-cm5) (device-tree
-overlays and DKMS drivers for a stock Raspberry Pi kernel), derived from
-ClockworkPi's and ak-rex's kernel trees.
+Neither way needs a new installation: the account, apps and files stay. The kernel and `PectinMetal.bundle` always
+change together, because they must come from the same build. Update only to a build for the macOS version that is installed.
 
-The AXP228 and DSI display implementation design is in
-[docs/uconsole.md](../../docs/uconsole.md). The display is the main blocker: Pectin would need an RP1 DSI transmitter
-driver, the `cwu50` panel initialisation sequence and backlight control, plus
-integration into the macOS display path. The AXP228 and audio drivers are
-smaller, independent pieces. Do not expect a ready image until those exist and
-have been tested on real hardware.
+With macOS running on the uConsole and Remote Login turned on:
+
+```sh
+./tools/uconsole/update-over-ssh.sh USER@HOST
+```
+
+Then restart. The replaced files stay on the uConsole, and `--rollback` puts them back. If it does not start any more,
+put the microSD card into a Mac and install a working build:
+
+```sh
+./tools/uconsole/update-pectin-sd.sh
+```
+
+## Move from the microSD card to the NVMe drive
+
+[move-to-nvme.sh](move-to-nvme.sh) runs on the uConsole, in macOS. It **erases the NVMe drive**, including a Debian or
+Ubuntu installation on it, and copies the running macOS there with its account, apps and files. Back up first. The card
+stays as it is.
+
+```sh
+sudo ./move-to-nvme.sh --check   # shows both drives and changes nothing
+sudo ./move-to-nvme.sh           # asks before it erases anything, takes about half an hour
+```
+
+Then shut down, take out the card, start, and run `sudo ./move-to-nvme.sh --grow` to use the whole drive. The usual boot
+order tries the card first, so the uConsole starts from the NVMe drive once the card is out.
 
 ## Dual boot: keep Debian/Ubuntu on the NVMe
 
@@ -140,16 +149,8 @@ bootloader lives in the module's EEPROM/SPI, not on the disk, so if you changed
 
 ## Building Pectin here
 
-The stock Pectin runtime for Pi 5 / CM5 / 500+ can be built on an Apple silicon
-Mac with:
-
 ```sh
-./pectin-prepare build --ipsw ~/Downloads/UniversalMac_27.2.1_26B131_Restore.ipsw
+./pectin-prepare build
 ```
 
-It needs Xcode, Homebrew tools (`aarch64-elf-gcc` and `aarch64-elf-binutils`
-are currently missing on this machine; the installer offers to install them),
-about 100 GB of free space and the macOS 27.2.1 (26B131) IPSW. That produces the
-upstream CM5 runtime, which does not yet drive the uConsole panel. uConsole
-support has to be implemented in `drivers/display`, `drivers/power` and
-`drivers/audio` and tested on the device.
+See [docs/runtime.md](../../docs/runtime.md) for what it needs.

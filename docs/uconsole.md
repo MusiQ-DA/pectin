@@ -331,7 +331,6 @@ of the time remaining.
 - The charger registers, including `0x33`, are never written.
 
 ### Power off and restart
-### Power off and restart
 
 macOS shutdown calls `systemWillShutdown` on services in the power plane
 (`platform/bcm2712/power_plane.hpp`). PSCI `SYSTEM_OFF`/`SYSTEM_RESET` go to
@@ -350,6 +349,21 @@ the Pi firmware; on the uConsole, the AXP228 must be told to cut power
   shutdown notification.
 - On `will_restart`: do not touch AXP; let PSCI `SYSTEM_RESET` reset the SoC.
 - AXP's own long-press hardware power-off remains the last-resort path.
+
+### Sleep
+
+Pectin lets a Pi sleep and wakes it from USB, the network or the power button. On the uConsole none of the parts
+within reach can do that: the keyboard is on the DWC2 controller, which is off during sleep, and the power key is an
+event in the AXP228, which needs the bit-banged bus. A sleeping uConsole would look dead. So
+[dwc2_host.cpp](../drivers/usb/dwc2_host.cpp) holds a power assertion: the display goes off as usual, the board stays
+on. The cost is battery life with the display off. Remove the assertion once the AXP228's interrupt line can end a sleep.
+
+### Shared Pectin services that stay off
+
+- **USB-C device port.** It uses the same DWC2 controller as the built-in keyboard, which needs it as a host.
+- **Power supply report.** It describes a USB-C supply on the Pi's own connector. The uConsole is powered through the AXP228.
+- **Films without the GPU.** Pectin can give a film its own HVS plane. The uConsole's desktop is composed and turned
+  first, and that step has no plane for a film, so films are drawn by the GPU.
 
 ## DSI panel driver
 
@@ -997,6 +1011,18 @@ power.
 Add the [built-in audio output](#built-in-audio) on RP1; document limitations; run full host test
 suite and hardware regression matrix; prepare upstream PR(s) with reference
 notes and acknowledgments.
+
+## Following upstream
+
+[uconsole-upstream.yml](../.github/workflows/uconsole-upstream.yml) looks for new upstream commits every day. It merges
+them into the port, compiles the drivers, runs the host tests that need no Apple files and publishes the result as the
+branch `uconsole-next`. `uconsole-next` is **not tested on a uConsole**. Build and try it, then move `uconsole-cm5` to it.
+A conflict or a failed test opens an issue instead. Resolve it by merging `upstream/main` into `uconsole-cm5` by hand.
+
+GitHub runs schedules only from the default branch, and turns them off in a repository without activity for 60 days.
+
+The workflow does not cover the size of the finished drivers, the bootable image or macOS itself. Those need the macOS
+files, which cannot be redistributed, so they are built on a Mac.
 
 ## Risks and open questions
 

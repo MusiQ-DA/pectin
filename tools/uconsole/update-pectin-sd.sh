@@ -1,32 +1,29 @@
 #!/usr/bin/env bash
 # Update an existing Pectin microSD installation in place (no full erase).
 #
-# Copies the new BOOT kernel/device-trees/overlays from build/output/BOOT to the
-# card's BOOT partition. Keeps the installed cmdline.txt, config.txt and all
-# macOS partitions untouched. Use --bundle to also replace the signed
-# PectinMetal.bundle on the mounted Pectin System volume (if writable).
+# Copies the new BOOT kernel, device trees and overlays, and the PectinMetal.bundle
+# of the same build. The two must match, so without access to the macOS Data volume
+# nothing is changed. Keeps cmdline.txt, config.txt, the account, apps and files.
+# To update a running uConsole instead, use update-over-ssh.sh.
 #
 # Usage:
-#   ./update-pectin-sd.sh [--disk diskN] [--runtime build/output] [--bundle]
+#   ./update-pectin-sd.sh [--disk diskN] [--runtime build/output]
 
 set -Eeuo pipefail
 
 PROG=$(basename "$0")
 DISK=""
 RUNTIME="build/output"
-BUNDLE=0
 
 usage() {
     cat <<USAGE
-Usage: ./$PROG [--disk diskN] [--runtime DIR] [--bundle]
+Usage: ./$PROG [--disk diskN] [--runtime DIR]
 
 Incrementally update a Pectin microSD card on macOS.
 
 Options:
   --disk diskN      SD card whole disk (default: detect Built In SDXC Reader)
   --runtime DIR     Runtime output directory (default: build/output)
-  --bundle          Also copy Library/GPUBundles/PectinMetal.bundle if the
-                    Pectin System volume is mounted and writable
   --help            Show this help
 USAGE
 }
@@ -37,7 +34,6 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --disk) [[ $# -ge 2 ]] || die "--disk needs an argument"; DISK=$2; shift 2 ;;
         --runtime) [[ $# -ge 2 ]] || die "--runtime needs an argument"; RUNTIME=$2; shift 2 ;;
-        --bundle) BUNDLE=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -57,6 +53,36 @@ if [[ -z "$DISK" ]]; then
 fi
 DISK=${DISK#/dev/}
 [[ "$DISK" =~ ^disk[0-9]+$ ]] || die "invalid disk: $DISK"
+
+BUNDLE="$RUNTIME/Library/GPUBundles/PectinMetal.bundle"
+[[ -f "$BUNDLE/Contents/MacOS/PectinMetal" ]] || die "missing $BUNDLE"
+
+# The macOS Data volume holds the graphics driver. See tools/prepare/install.sh.
+CONTAINER=$(diskutil list "/dev/$DISK" | awk '/Apple_APFS / {for (i = 1; i < NF; i++) if ($i == "Container") {print $(i + 1); exit}}')
+[[ "$CONTAINER" =~ ^disk[0-9]+$ ]] || die "no macOS container found on /dev/$DISK"
+DATA_PART=$(diskutil apfs list "$CONTAINER" | awk '/\(Data\)/ {for (i = 1; i <= NF; i++) if ($i ~ /^disk[0-9]+s[0-9]+$/) {print $i; exit}}')
+[[ -n "$DATA_PART" ]] || die "no macOS Data volume found on /dev/$DISK"
+diskutil mount "/dev/$DATA_PART" >/dev/null || die "could not mount the macOS Data volume"
+DATA=$(diskutil info "/dev/$DATA_PART" | awk -F': *' '/Mount Point/ {print $2; exit}')
+DRIVER=System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PectinMetal.bundle/Contents/MacOS/PectinMetal
+[[ -n "$DATA" && -e "$DATA/Library/GPUBundles/PectinMetal.bundle" ]] || die "Pectin is not installed on $DATA_PART"
+
+echo "==> Updating the graphics driver on $DATA (sudo required)"
+sudo /bin/bash -euc '
+    data=$1 bundle=$2 driver=$3
+    installed=$data/Library/GPUBundles/PectinMetal.bundle
+    mkdir -p "$data/${driver%/*}" "$installed/Contents/MacOS"
+    cp -X "$bundle/Contents/MacOS/PectinMetal" "$data/$driver.new"
+    cmp "$bundle/Contents/MacOS/PectinMetal" "$data/$driver.new"
+    mv -f "$data/$driver.new" "$data/$driver"
+    for file in Info.plist Resources/THIRD_PARTY_NOTICES.txt _CodeSignature/CodeResources; do
+        cp -X "$bundle/Contents/$file" "$installed/Contents/$file"
+    done
+    ln -sfn "/$driver" "$installed/Contents/MacOS/PectinMetal"
+    chown -R 0:0 "$installed" "$data/${driver%/Contents/*}"
+    chmod -R u+rwX,go+rX,go-w "$installed" "$data/${driver%/Contents/*}"
+' - "$DATA" "$BUNDLE" "$DRIVER"
+sync
 
 # Locate the BOOT partition (EFI/FAT32 volume named BOOT).
 BOOT_PART=$(diskutil list "/dev/$DISK" 2>/dev/null | awk '/BOOT/ {print $NF; exit}')
@@ -109,28 +135,6 @@ else
     sudo dd if="$img" of="$rdev" bs=4m conv=fsync
     rm -rf "$tmpdir"
     trap - EXIT
-fi
-
-if [[ $BUNDLE -eq 1 ]]; then
-    # Pectin System is an APFS volume; mount it if the card exposes it.
-    SYSTEM_PART=$(diskutil list "/dev/$DISK" 2>/dev/null | awk '/Pectin System/ {print $NF; exit}')
-    if [[ -n "$SYSTEM_PART" ]]; then
-        diskutil mount "/dev/$SYSTEM_PART" >/dev/null 2>&1 || true
-    fi
-    FOUND=""
-    for v in /Volumes/*; do
-        [[ -d "$v/Library/GPUBundles" ]] || continue
-        FOUND=$v
-        break
-    done
-    if [[ -n "$FOUND" && -w "$FOUND/Library/GPUBundles" ]]; then
-        echo "==> Updating PectinMetal.bundle on $FOUND"
-        rm -rf "$FOUND/Library/GPUBundles/PectinMetal.bundle"
-        cp -R "$RUNTIME/Library/GPUBundles/PectinMetal.bundle" "$FOUND/Library/GPUBundles/"
-        sync
-    else
-        echo "warning: Pectin System volume not mounted/writable; bundle not updated" >&2
-    fi
 fi
 
 echo "==> Unmounting and ejecting /dev/$DISK"
