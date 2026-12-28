@@ -1,0 +1,26 @@
+#pragma once
+/* RP1 DSI1 + cwu50 panel + OCP8178 backlight bring-up for the uConsole.
+ *
+ * Standalone panel path used for M2 bring-up (static test pattern); the
+ * IOMobileFramebuffer backend integration builds on the same primitives.
+ */
+
+#include <stdint.h>
+
+namespace pectin::uconsole_display {
+
+/* Configure clocks/D-PHY/DSI host, initialise the panel, start DSI DMA on a
+ * linear BGRA8888 framebuffer, and turn on the backlight. The framebuffer must
+ * be physically contiguous, 4 KiB aligned, and at least stride * 1280 bytes. */
+bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept;
+
+/* Stop DMA/panel output and release the panel (best effort). */
+void shutdown() noexcept;
+
+/* 0..9 brightness level; 0 turns the backlight off. */
+void set_backlight(uint32_t level) noexcept;
+
+/* Standalone test-pattern bring-up (allocates the framebuffer). */
+bool bringup() noexcept;
+
+}  // namespace pectin::uconsole_display

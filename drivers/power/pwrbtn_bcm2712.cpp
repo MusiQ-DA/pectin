@@ -17,6 +17,7 @@
 #include "pwrbtn_kpi_slots.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "uconsole.hpp"
 
 namespace pectin::pwrbtn {
 namespace {
@@ -70,6 +71,8 @@ struct State {
     IOTimerEventSource *timer;
     bool started;
     bool irq_enabled;
+    bool axp;
+    bool axp_pressed;
 };
 State g;
 
@@ -178,10 +181,21 @@ void setup_pwr_irq() noexcept {
 
 /* Runs on the service's own work loop, like AppleVirtualPlatformButtons' event sources. */
 void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
-    const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
+    bool pressed = false;
+    if (g.axp) {
+        bool press = false, release = false;
+        if (uconsole::read_pek(press, release)) {
+            if (press) g.axp_pressed = true;
+            if (release) g.axp_pressed = false;
+        }
+        pressed = g.axp_pressed;
+    } else {
+        const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
+        pressed = level_is_pressed(data);
+    }
     const bool was_armed = g.deb.armed;
     uint64_t edge_us = 0ULL;
-    const Edge e = g.deb.step(level_is_pressed(data), now_usec(), &edge_us);
+    const Edge e = g.deb.step(pressed, now_usec(), &edge_us);
     if (!was_armed && g.deb.armed) {
         kpi_IORegistryEntry_setPropBool(g.svc, "Armed", true);
         klog("[pectin:power] PWR_GPIO idle high: armed\n");
@@ -266,24 +280,31 @@ bool start() noexcept {
                           kDefaultPollMs, kMinPollMs, kMaxPollMs);
     g.deb.reset(static_cast<uint64_t>(g.debounce_ms) * 1000ULL);
 
-    if (!g.gio.map(kGioBase, kGioSize)) {
-        klog("[pectin:power] cannot map gio @0x%llx\n", kGioBase);
-        return false;
+    g.axp = uconsole::present();
+    g.axp_pressed = false;
+    if (g.axp) {
+        klog("[pectin:power] uConsole AXP228 PEK input, debounce %u ms, poll %u ms, %s\n",
+             g.debounce_ms, g.poll_ms, g.mode == Mode::On ? "HID power key" : "observe only (pi5_pwrbtn=2)");
+    } else {
+        if (!g.gio.map(kGioBase, kGioSize)) {
+            klog("[pectin:power] cannot map gio @0x%llx\n", kGioBase);
+            return false;
+        }
+        const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
+        const uint32_t iodir = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegIodir));
+        log_pinctrl();
+        if (!bus_reads_valid(data, iodir)) {
+            klog("[pectin:power] gio reads all-ones (block not reachable): not starting\n");
+            return false;
+        }
+        if (!line_is_input(iodir)) {
+            klog("[pectin:power] PWR_GPIO (gio 20) is an output (IODIR=0x%08x): not starting, line left as is\n", iodir);
+            return false;
+        }
+        klog("[pectin:power] PWR_GPIO gio 20 input, level %s (DATA=0x%08x IODIR=0x%08x), debounce %u ms, poll %u ms, %s\n",
+             level_is_pressed(data) ? "LOW (pressed)" : "high (released)", data, iodir, g.debounce_ms, g.poll_ms,
+             g.mode == Mode::On ? "HID power key" : "observe only (pi5_pwrbtn=2)");
     }
-    const uint32_t data = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegData));
-    const uint32_t iodir = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegIodir));
-    log_pinctrl();
-    if (!bus_reads_valid(data, iodir)) {
-        klog("[pectin:power] gio reads all-ones (block not reachable): not starting\n");
-        return false;
-    }
-    if (!line_is_input(iodir)) {
-        klog("[pectin:power] PWR_GPIO (gio 20) is an output (IODIR=0x%08x): not starting, line left as is\n", iodir);
-        return false;
-    }
-    klog("[pectin:power] PWR_GPIO gio 20 input, level %s (DATA=0x%08x IODIR=0x%08x), debounce %u ms, poll %u ms, %s\n",
-         level_is_pressed(data) ? "LOW (pressed)" : "high (released)", data, iodir, g.debounce_ms, g.poll_ms,
-         g.mode == Mode::On ? "HID power key" : "observe only (pi5_pwrbtn=2)");
 
     if (!make_class()) return false;
     IOService *resources = kpi_IOService_getResourceService();
@@ -302,7 +323,7 @@ bool start() noexcept {
     kpi_IORegistryEntry_setPropStr(svc, "Product", "Raspberry Pi Power Button");
     kpi_IORegistryEntry_setPropStr(svc, "Manufacturer", "Raspberry Pi");
     kpi_IORegistryEntry_setPropBool(svc, "Built-In", true);
-    kpi_IORegistryEntry_setPropStr(svc, "GPIO", "gio 20 PWR_GPIO (active low, PMIC)");
+    kpi_IORegistryEntry_setPropStr(svc, "GPIO", g.axp ? "uConsole AXP228 PEK" : "gio 20 PWR_GPIO (active low, PMIC)");
     kpi_IORegistryEntry_setPropU64(svc, "DebounceMs", g.debounce_ms, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "PollMs", g.poll_ms, 32u);
     kpi_IORegistryEntry_setPropStr(svc, "Mode", g.mode == Mode::On ? "hid" : "observe");
@@ -317,7 +338,7 @@ bool start() noexcept {
         return false;
     }
     g.started = true;
-    setup_pwr_irq();
+    if (!g.axp) setup_pwr_irq();
     (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, g.poll_ms);
     klog("[pectin:power] %s published (IOHIDEventService, usage page 0x%x/0x%x, key 0x%x/0x%x)\n", kClassName,
          kHidPageConsumer, kHidUsageConsumerControl, kHidPageConsumer, kHidUsagePower);

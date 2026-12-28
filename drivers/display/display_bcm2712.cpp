@@ -27,6 +27,8 @@
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
+#include "dsi_rp1.hpp"
+#include "uconsole.hpp"
 
 namespace pectin::display {
 
@@ -2674,6 +2676,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
 }
 
 [[gnu::cold, clang::minsize]] bool register_display() noexcept {
+    if (uconsole::present()) {
+        (void)uconsole_display::bringup();
+        return false;
+    }
     if (g_boot_fb) return true;
 
     IOService *resources = kpi_IOService_getResourceService();

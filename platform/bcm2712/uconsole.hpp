@@ -70,4 +70,34 @@ inline constexpr uint32_t kBacklightDefaultLevel = 5u;
 /* Boot argument that disables runtime uConsole probing. */
 inline constexpr const char *kDisableBootArg = "pectin_uconsole";
 
+/* ---- Runtime integration (uconsole.cpp) --------------------------------- */
+/* Probe the AXP228 and, on success, enable the uConsole rails and reserve the
+ * internal GPIOs from the 40-pin header API. Returns true when this is a
+ * uConsole; safe to call once during board discovery. */
+bool init() noexcept;
+bool present() noexcept;
+
+struct BatterySnapshot {
+    bool valid = false;
+    bool ac_present = false;
+    bool ac_available = false;
+    bool charging = false;
+    bool battery_present = false;
+    bool fg_valid = false;
+    uint8_t percent = 0u;
+    uint32_t voltage_uv = 0u;
+    uint32_t current_ua = 0u;
+};
+
+/* Cached snapshot from the last refresh (no I2C in the caller). */
+bool battery(BatterySnapshot &out) noexcept;
+/* Read the AXP228 status/ADC registers and update the cached snapshot. */
+bool refresh_battery() noexcept;
+
+/* Acknowledge and decode the AXP228 PEK edge latches. */
+bool read_pek(bool &press, bool &release) noexcept;
+
+/* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
+bool power_off() noexcept;
+
 }  // namespace pectin::uconsole

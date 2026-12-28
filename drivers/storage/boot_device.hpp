@@ -46,6 +46,8 @@ bool ethernet_interrupt() noexcept;
 
 // Resolved cooling configuration. No pointers into the temporary FDT copy.
 const header::Config &ports() noexcept;
+/* Reserve internal carrier GPIOs from the 40-pin header API (call before header::start). */
+void reserve_header_pins(uint32_t mask) noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;

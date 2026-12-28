@@ -25,6 +25,7 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 #include "wifi_cyw43455.hpp"
+#include "uconsole.hpp"
 
 // Volatile: an installer fills the slot in the finished image.
 extern "C" const volatile addon_slot pectin_addon_slot;
@@ -99,6 +100,7 @@ void discover_board() {
     klog("[pectin:platform] initializing board and storage\n");
     mbox::init();
     sysinfo::publish();
+    (void)uconsole::init();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");

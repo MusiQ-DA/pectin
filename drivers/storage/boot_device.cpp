@@ -534,6 +534,11 @@ bool ethernet_interrupt() noexcept {
 }
 
 const header::Config &ports() noexcept { return g.ports; }
+void reserve_header_pins(uint32_t mask) noexcept {
+    if (!g.fdt_ok) return;
+    g.ports.reserve(mask);
+    g.ports.resolve();
+}
 
 uint32_t pcie1_link_speed() noexcept {
     return g.pcie1_speed ? g.pcie1_speed : platform::pcie::default_link_speed;
