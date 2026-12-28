@@ -63,10 +63,10 @@ struct Rp1Bus {
     void sclLow() noexcept { setLine(kSclPin, true); }
     void sclRelease() noexcept { setLine(kSclPin, false); }
     bool sdaHigh() const noexcept {
-        return ((s->control.rd32(kGpioStatusOff(kSdaPin)) >> 17) & 1u) != 0u;
+        return ((s->rio.rd32(kRioIn) >> kSdaPin) & 1u) != 0u;
     }
     bool sclHigh() const noexcept {
-        return ((s->control.rd32(kGpioStatusOff(kSclPin)) >> 17) & 1u) != 0u;
+        return ((s->rio.rd32(kRioIn) >> kSclPin) & 1u) != 0u;
     }
 };
 

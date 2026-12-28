@@ -38,6 +38,7 @@ inline constexpr uint32_t kGpioCtrlOff(uint32_t n) noexcept { return 8u * n + 4u
 inline constexpr uint32_t kPadOff(uint32_t n) noexcept { return 4u + 4u * n; }
 inline constexpr uint32_t kRioOut = 0x00u;
 inline constexpr uint32_t kRioOe = 0x04u;
+inline constexpr uint32_t kRioIn = 0x08u;
 inline constexpr uint32_t kRioSetAlias = 0x2000u;
 inline constexpr uint32_t kRioClrAlias = 0x3000u;
 inline constexpr uint32_t kRioBit(uint32_t n) noexcept { return 1u << n; }

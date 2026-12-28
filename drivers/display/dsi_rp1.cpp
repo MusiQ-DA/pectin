@@ -89,7 +89,7 @@ void configureInputPin(uint32_t pin) noexcept {
 }
 
 bool readPin(uint32_t pin) noexcept {
-    return ((g.control.rd32(uconsole::kGpioStatusOff(pin)) >> 17) & 1u) != 0u;
+    return ((g.rio.rd32(uconsole::kRioIn) >> pin) & 1u) != 0u;
 }
 
 bool mapBlocks() noexcept {
@@ -171,7 +171,6 @@ void configureClocks() noexcept {
     g.clocks.wr32(dsi::kClkMipi1CfgCtrl,
                   (ctrl & ~dsi::kClkCtrlAuxSrcMask & ~0x1fu) | 1u | dsi::kClkCtrlEnable);
     platform::dsb_sy();
-    enableDpiClock();
 }
 
 bool waitCmdFifo() noexcept {
@@ -315,6 +314,9 @@ bool hostInit() noexcept {
     g.host.wr32(dsi::kDsiPhyTmrLpclkCfg, hs.clk_lp2hs | (static_cast<uint32_t>(hs.clk_hs2lp) << 16));
     g.host.wr32(dsi::kDsiPhyTmrCfg, hs.data_lp2hs | (static_cast<uint32_t>(hs.data_hs2lp) << 16));
 
+    // Match rp1-dsi order: host registers first, then PHY PLL/reset, then lock/start.
+    dphyInit();
+
     if (!waitFor([]() noexcept { return (g.host.rd32(dsi::kDsiPhyStatus) & 1u) != 0u; }, 16384u, 10u))
         klog("[pectin:uconsole] DSI PLL lock timeout\n");
 
@@ -379,7 +381,6 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.stride = stride_bytes;
     setupOutputPins();
     configureClocks();
-    dphyInit();
     if (!hostInit()) return false;
     if (!panelInit()) return false;
 
