@@ -22,9 +22,10 @@ void set_backlight(uint32_t level) noexcept;
 uint32_t backlight_level() noexcept;
 
 /* Point the DSI DMA at a scanout buffer (latched at the next frame boundary) and
- * wait for a frame-start event (used for tear-free double-buffered flips). */
+ * wait for a frame-start event (used for tear-free double-buffered flips).
+ * wait_frame() returns false if the DMA did not take the buffer within 25 ms. */
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept;
-void wait_frame() noexcept;
+bool wait_frame() noexcept;
 
 /* Bring-up trace: log the live scanout, link and backlight-pin state. */
 void trace_state() noexcept;

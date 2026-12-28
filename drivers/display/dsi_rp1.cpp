@@ -555,16 +555,17 @@ void trace_state() noexcept {
     uconsole::debug_event("  pins", g.rio.rd32(uconsole::kRioOut), g.rio.rd32(uconsole::kRioOe));
 }
 
-void wait_frame() noexcept {
-    if (!g.ready) return;
+bool wait_frame() noexcept {
+    if (!g.ready) return false;
     for (uint32_t i = 0u; i < 25u; ++i) {
         if (g.dma.rd32(dsi::kDmaIrqFlags) & dsi::kDmaIrqDmaReady) {
             g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqDmaReady);
-            return;
+            return true;
         }
         kpi_IOSleep(1u);
     }
     g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqFrameStart);
+    return false;
 }
 
 bool bringup() noexcept {

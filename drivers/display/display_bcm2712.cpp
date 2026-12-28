@@ -31,6 +31,7 @@
 #include "panel_cwu50.hpp"
 #include "backlight_ocp8178.hpp"
 #include "uconsole.hpp"
+#include "writeback.hpp"
 
 namespace pectin::display {
 
@@ -371,6 +372,46 @@ inline uint32_t hvs_dl_reg(uint32_t ch) noexcept {
     return scanout_image::channel(g_hvs_d0, ch).active;
 }
 
+#include "writeback_engine.hpp"
+
+// The uConsole's picture: HVS and MOP turn the desktop and the cursor into one of two portrait
+// buffers, and the panel's DMA reads those. Only `active` once a frame has proved to work, before
+// macOS learns the size of the display. On other boards it never is.
+struct UconsoleComposer {
+    bool active = false;
+    // fb_lock
+    writeback::Requests requests{};
+    bool resting = false;
+    // compose_thread()
+    writeback::Outputs outputs{};
+    writeback::Failures failures{};
+    uint32_t frames = 0u;
+    uint32_t failed = 0u;
+    ScanoutStorage buffers[2]{};
+};
+UconsoleComposer g_composer{};
+
+constexpr writeback::Size kPanelSize{panel_cwu50::kWidth, panel_cwu50::kHeight};
+constexpr writeback::Size kDesktopSize = writeback::turned(kPanelSize);
+constexpr uint32_t kPanelStride = (kPanelSize.width * 4u + 63u) & ~63u;
+constexpr uint32_t kDesktopStride = (kDesktopSize.width * 4u + 63u) & ~63u;
+// Either shape fits in the same buffer.
+static_assert(kPanelStride * kPanelSize.height == kDesktopStride * kDesktopSize.height);
+
+/* Bring-up trace: the scanout and link state behind a few presented frames. */
+void trace_uconsole_flip(uint32_t idx) noexcept {
+    static uint32_t flips = 0u;
+    const uint32_t n = ++flips;
+    if (n != 1u && n != 30u && n != 300u) return;
+    uconsole::debug_event("flip", n, idx);
+    uconsole_display::trace_state();
+}
+
+void compose_locked(bool pointer_image) noexcept {
+    g_composer.requests.add(pointer_image);
+    kpi_thread_wakeup_prim(&g_composer.requests, false, kThreadAwakened);
+}
+
 [[gnu::noinline]] void upload_pointer(DisplayState &d) noexcept {
     d.pointer.upload(d.cursor_memory.as<volatile uint32_t>() +
                      d.cursor_storage.current * cursor::bank_bytes / sizeof(uint32_t), d.fb.hdr_white,
@@ -380,6 +421,7 @@ inline uint32_t hvs_dl_reg(uint32_t ch) noexcept {
 void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     if (d.blocked()) return;
     if (!d.cursor_memory.valid()) return;
+    if (g_composer.active) return compose_locked(upload);
     if (!d.hvs_cursor_ready) { // no output here, but an add-on may show the pointer
         if (upload) upload_pointer(d);
         return;
@@ -428,6 +470,23 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
         g_hvs.wr32(kHvs6DlistOff + 4 * (filter_address(d.secondary) + i), hvs::coefficient_word(i));
 }
 
+// Both allocations live with the output, including across mode changes, and are kept without
+// a running output too: an add-on may show the pointer.
+[[gnu::cold, clang::minsize]] bool allocate_pointer(DisplayState &d) noexcept {
+    auto *pixels = static_cast<uint32_t *>(kpi_IOMallocData(cursor::source_bytes));
+    if (!pixels) return false;
+    if (!d.cursor_memory.alloc(cursor::banks * cursor::bank_bytes, kHostPageSize)) {
+        kpi_IOFreeData(pixels, cursor::source_bytes);
+        klog("[pectin:hvs] Cannot allocate cursor buffers\n");
+        return false;
+    }
+    mem_zero(pixels, cursor::source_bytes);
+    d.pointer.pixels = pixels;
+    return true;
+}
+
+#include "compositor_uconsole.hpp"
+
 /* Runs at boot and again after every hot-plug framebuffer change (the HVS6 is mapped and the
  * cursor buffer allocated only once). */
 [[gnu::cold, clang::minsize]] void hvs_cursor_init(DisplayState &d) noexcept {
@@ -450,20 +509,8 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     }
     g_hvs_d0 = (ver_id == 0x54u);
 
-    // Both allocations live with the output, including across mode changes, and are kept without
-    // a running output too: an add-on may show the pointer.
     const bool again = d.cursor_memory.valid();
-    if (!again) {
-        auto *pixels = static_cast<uint32_t *>(kpi_IOMallocData(cursor::source_bytes));
-        if (!pixels) return;
-        if (!d.cursor_memory.alloc(cursor::banks * cursor::bank_bytes, kHostPageSize)) {
-            kpi_IOFreeData(pixels, cursor::source_bytes);
-            klog("[pectin:hvs] Cannot allocate cursor buffers\n");
-            return;
-        }
-        mem_zero(pixels, cursor::source_bytes);
-        d.pointer.pixels = pixels;
-    }
+    if (!again && !allocate_pointer(d)) return;
 
     const uint32_t fb_lo = static_cast<uint32_t>(d.fb.phys_addr & 0xFFFFFFFFu);
     const uint32_t scan1_lo = d.scan1.valid() ? static_cast<uint32_t>(d.scan1.phys & 0xFFFFFFFFu) : 0u;
@@ -1710,6 +1757,7 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
         if (d.fb_lock) {
             kpi_IOLockLock(d.fb_lock);
             d.blanked = blank;
+            if (!blank) commit_planes_locked(d);
             kpi_IOLockUnlock(d.fb_lock);
         }
         uconsole::debug_event("blank", blank ? 1u : 0u, 0u);
@@ -1934,6 +1982,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         }
         if (frame.painted) {
             cpu_cache_clean_inv(dst_fb, d.fb_frame_bytes);
+            if (g_composer.active) commit_planes_locked(d);
             if (d.fb_double_buffered) {
                 /* Tear-free 60 Hz hardware HDMI page-flip synchronized to VideoCore VSync */
                 if (d.has_edid) mbox::wait_vsync();
@@ -2704,8 +2753,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
 
 [[gnu::cold, clang::minsize]] bool register_uconsole_display() noexcept {
     if (g_boot_fb) return true;
-    const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
-    const uint32_t frame_bytes = stride * panel_cwu50::kHeight;
+    constexpr uint32_t frame_bytes = kPanelStride * kPanelSize.height;
     uconsole::debug_log("display: register enter");
     if (!g_uconsole_fb.valid() && !g_uconsole_fb.alloc(frame_bytes, 65536u)) {
         klog("[pectin:uconsole] display framebuffer allocation failed (%u bytes)\n", frame_bytes);
@@ -2715,7 +2763,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     uconsole::debug_log("display: fb ok");
     auto &d = g_primary;
     mem_zero(&d, sizeof(d));
-    d.fb = {g_uconsole_fb.phys, panel_cwu50::kWidth, panel_cwu50::kHeight, stride, frame_bytes, 0u};
+    d.fb = {g_uconsole_fb.phys, kDesktopSize.width, kDesktopSize.height, kDesktopStride, frame_bytes, 0u};
     d.fb_md = reinterpret_cast<IOMemoryDescriptor *>(g_uconsole_fb.desc);
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(d.fb_md));
     d.fb_map = kpi_IOMemoryDescriptor_map(d.fb_md, 0u);
@@ -2738,7 +2786,17 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     d.present_lock = kpi_IOLockAlloc();
     if (!d.fb_lock || !d.present_lock) return false;
 
-    const auto &timing = panel_cwu50::kTiming;
+    // Fill the framebuffer white before anything scans or composes it.
+    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
+    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
+    platform::dsb_sy();
+    uconsole::debug_log_hex("fb: px0", reinterpret_cast<volatile uint32_t *>(d.fb_pixels)[0]);
+
+    // Landscape with a cursor if the HVS and the MOP work. Otherwise the panel reads the desktop itself.
+    const bool turned = compositor_start(d);
+    const auto timing = turned ? dsi::turnedTiming(panel_cwu50::kTiming) : panel_cwu50::kTiming;
+    if (!turned) d.fb = {g_uconsole_fb.phys, kPanelSize.width, kPanelSize.height, kPanelStride, frame_bytes, 0u};
+    const uint32_t stride = d.fb.stride;
     const uint32_t refresh = dsi::refreshMilliHz(timing);
     mem_zero(&d.active_kms_timing, sizeof(d.active_kms_timing));
     d.active_kms_timing.width = static_cast<uint16_t>(timing.width);
@@ -2760,18 +2818,15 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     d.edid_len = 0u;
     mem_zero(&d.edid_mode, sizeof(d.edid_mode));
 
-    // Fill the framebuffer white before the DSI DMA starts scanning it.
-    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
-    cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
-    platform::dsb_sy();
-    uconsole::debug_log_hex("fb: px0", reinterpret_cast<volatile uint32_t *>(d.fb_pixels)[0]);
     uconsole_display::debug_blink(1u);
-    if (!uconsole_display::init(g_uconsole_fb.phys, stride)) {
+    const uint64_t shown = turned ? g_composer.buffers[g_composer.outputs.front()].phys : g_uconsole_fb.phys;
+    if (!uconsole_display::init(shown, kPanelStride)) {
         klog("[pectin:uconsole] DSI panel init failed\n");
         uconsole::debug_log("display: dsi init failed");
         return false;
     }
     uconsole::debug_log("display: dsi init ok");
+    if (turned) kpi_IOCreateThread(compose_thread, nullptr);
 
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources) return false;
@@ -2820,6 +2875,10 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     for (uint32_t i = 0; i < frame_bytes / 4u; ++i) reinterpret_cast<uint32_t *>(d.fb_pixels)[i] = 0xffffffffu;
     cpu_cache_clean_inv(d.fb_pixels, frame_bytes);
     platform::dsb_sy();
+    if (turned) {
+        platform::ScopedIoLock held(d.fb_lock);
+        commit_planes_locked(d);
+    }
     uconsole::debug_log("display: white refilled");
     return d.mfb_instance != nullptr || g_boot_fb != nullptr;
 }
@@ -3282,9 +3341,10 @@ uint32_t hvs_frame_count(DisplayState &d) noexcept {
  * the armed head and scans the armed buffer, or two frame-counter steps have passed since it was
  * armed (at least one frame start, where LPTRS is latched, lies in between). */
 bool scanout_latched_locked(DisplayState &d) noexcept {
+    if (g_composer.active) return !d.scan_pending; // compose_thread() clears it
     if (uconsole::present()) {
         if (!d.scan_pending) return true;
-        uconsole_display::wait_frame();
+        (void)uconsole_display::wait_frame();
         d.scan_stats.settle(true);
         d.scan_pending = false;
         return true;
@@ -3319,18 +3379,9 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
     return false;
 }
 
-/* Bring-up trace: the scanout and link state behind a few presented frames. */
-void trace_uconsole_flip(uint32_t idx) noexcept {
-    static uint32_t flips = 0u;
-    const uint32_t n = ++flips;
-    if (n != 1u && n != 30u && n != 300u) return;
-    uconsole::debug_event("flip", n, idx);
-    uconsole_display::trace_state();
-}
-
 void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexcept {
     if (d.blocked()) return;
-    if (uconsole::present()) {
+    if (uconsole::present() && !g_composer.active) {
         const uint64_t pa = scan_phys(d, idx);
         d.scan_layout = layout;
         trace_uconsole_flip(idx);
@@ -3351,6 +3402,12 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     d.scan_front = idx;
     d.scan_address = pa;
     d.scan_stats.settle();
+    if (g_composer.active) {
+        d.scan_arm_frcnt = (d.scan_arm_frcnt + 1u) & 0x3fu;
+        // While nothing is composed, nothing reads the other buffer either.
+        d.scan_pending = !g_composer.resting;
+        return;
+    }
     d.scan_arm_frcnt = hvs_frame_count(d);
     d.scan_pending = true;
 }
@@ -3447,7 +3504,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     FlipWait wait;
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
-            if (dual_displays_published()) {
+            if (dual_displays_published() || g_composer.active) {
                 // Both buffers may still be in use. Leave the armed flip in
                 // place so a later swap can acquire the back buffer safely.
                 kpi_IOLockUnlock(d.fb_lock);
@@ -3471,7 +3528,14 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             return ScanoutResult::kUnavailable;
         }
         waited = true;
-        if (g_hvs_irq_enabled) {
+        if (g_composer.active) {
+            uint64_t now_abs = 0, delta_abs = 0;
+            kpi_clock_get_uptime(&now_abs);
+            const uint64_t elapsed = now_usec() - start;
+            kpi_nanoseconds_to_absolutetime((elapsed < timeout_us ? timeout_us - elapsed : 1u) * 1000ull, &delta_abs);
+            (void)kpi_IOLockSleepDeadline(d.fb_lock, &d.scan_pending, now_abs + delta_abs, kThreadUnint);
+            kpi_IOLockUnlock(d.fb_lock);
+        } else if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
             const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
@@ -3548,7 +3612,7 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
                      static_cast<size_t>(d.fb.stride) * d.fb.height);
             cpu_cache_clean_inv(d.fb_pixels, static_cast<size_t>(d.fb.stride) * d.fb.height);
             scanout_arm_locked(d, 0u);
-        } else if (placed) {
+        } else if (placed || g_composer.active) {
             commit_planes_locked(d);
         }
         d.scan_owner = 0u;
@@ -4242,6 +4306,7 @@ void release_dual_presentation(uintptr_t owner) noexcept {
             if (d->fb_lock) {
                 kpi_IOLockLock(d->fb_lock);
                 if (d->scan_owner == owner) d->scan_owner = 0u;
+                if (g_composer.active && !d->secondary) commit_planes_locked(*d);
                 kpi_IOLockUnlock(d->fb_lock);
             }
             kpi_IOLockUnlock(d->present_lock);
