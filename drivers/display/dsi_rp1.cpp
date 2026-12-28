@@ -293,6 +293,10 @@ bool panelInit() noexcept {
     delayMs(panel_cwu50::kSlpOutWaitMs);
     if (!dcsWrite(dsi::kDcsDisplayOn, 0u, false)) return false;
     delayMs(panel_cwu50::kDisplayOnWaitMs);
+    /* Bring-up diagnostic: request JD9365 auto BIST pattern (0x4A=0x35). */
+    (void)dcsWrite(0x4Au, 0x35u, true);
+    delayMs(50u);
+    uconsole::debug_log("dsi: bist requested");
     logHex("dsi: clkmgr", g.host.rd32(dsi::kDsiClkMgrCfg));
     logHex("dsi: vidcfg", g.host.rd32(dsi::kDsiVidModeCfg));
     logHex("dsi: tocnt", g.host.rd32(dsi::kDsiToCntCfg));
