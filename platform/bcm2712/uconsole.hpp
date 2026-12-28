@@ -105,5 +105,6 @@ bool power_off() noexcept;
  * the unallocated gap near the end of the startup SD card (visible from a Mac
  * with read-pectin-log.sh even when the panel and UART are unavailable). */
 void debug_log(const char *text) noexcept;
+void debug_flush() noexcept;
 
 }  // namespace pectin::uconsole

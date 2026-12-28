@@ -203,6 +203,10 @@ void debug_log(const char *text) noexcept {
     (void)sdhci::debug_write(g_log, sizeof(g_log));
 }
 
+void debug_flush() noexcept {
+    (void)sdhci::debug_write(g_log, sizeof(g_log));
+}
+
 bool present() noexcept { return g.present; }
 
 bool init() noexcept {
