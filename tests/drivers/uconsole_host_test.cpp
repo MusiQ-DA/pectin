@@ -4,7 +4,7 @@
 //   - cwu50 panel variant/init tables
 //   - OCP8178 backlight framing
 //   - battery reports for the macOS power source
-//   - brightness HID descriptor, nits and levels
+//   - brightness fixed point, nits and levels
 //   - uConsole pin reservations
 
 #include <cassert>
@@ -451,44 +451,15 @@ void test_battery_report() {
     assert(battery::make_report(snapshot(true, false, 50u, 0u), b) && battery::state_changed(a, b));
 }
 
-void test_brightness_descriptor() {
-    const uint8_t *d = brightness::kReportDescriptor;
-    const size_t size = sizeof brightness::kReportDescriptor;
-    int64_t page = -1, logical_min = -1, logical_max = -1, physical_min = -1, physical_max = -1;
-    int64_t bits = -1, count = -1, exponent = -1, usage = -1;
-    int depth = 0, features = 0;
-    size_t i = 0;
-    while (i < size) {
-        const uint8_t prefix = d[i++];
-        const size_t n = (prefix & 3u) == 3u ? 4u : (prefix & 3u);
-        assert(i + n <= size);
-        uint32_t raw = 0u;
-        for (size_t k = 0; k < n; ++k) raw |= static_cast<uint32_t>(d[i + k]) << (8u * k);
-        i += n;
-        const int64_t value = n == 1u ? static_cast<int8_t>(raw)
-                            : n == 2u ? static_cast<int16_t>(raw) : static_cast<int32_t>(raw);
-        switch (prefix & 0xfcu) {
-        case 0x04: page = raw; break;
-        case 0x08: usage = raw; break;
-        case 0x14: logical_min = value; break;
-        case 0x24: logical_max = value; break;
-        case 0x34: physical_min = value; break;
-        case 0x44: physical_max = value; break;
-        case 0x54: exponent = value; break;
-        case 0x74: bits = raw; break;
-        case 0x94: count = raw; break;
-        case 0x84: assert(false); break;  // no report ID: the report is two bytes
-        case 0xa0: assert(page == 0x80 && usage == 0x01); ++depth; break;
-        case 0xc0: --depth; break;
-        case 0xb0: assert(page == 0x82 && usage == 0x10 && depth == 1); ++features; break;
-        default: assert(false);
-        }
-    }
-    assert(depth == 0 && features == 1 && exponent == 0);
-    assert(bits * count == static_cast<int64_t>(brightness::kReportBytes) * 8);
-    assert(physical_min == brightness::kMinNits && physical_max == brightness::kMaxNits);
-    assert(logical_min == physical_min * brightness::kUnitsPerNit);
-    assert(logical_max == physical_max * brightness::kUnitsPerNit);
+void test_brightness_fixed_point() {
+    assert(brightness::units_from_fixed(16u << 16) == brightness::kMinUnits);
+    assert(brightness::units_from_fixed(500u << 16) == brightness::kMaxUnits);
+    assert(brightness::units_from_fixed((100u << 16) | 0x8000u) == 100500u);
+    assert(brightness::units_from_fixed(0u) == 0u);
+    assert(brightness::units_from_fixed(0x7fffffffu) == brightness::kMaxUnits);
+    // Negative, both as 32-bit and sign-extended to 64 bits.
+    assert(brightness::units_from_fixed(0xffff0000u) == 0u);
+    assert(brightness::units_from_fixed(~uint64_t{0xffff}) == 0u);
 }
 
 void test_brightness_levels() {
@@ -497,9 +468,6 @@ void test_brightness_levels() {
         const uint32_t units = brightness::units_for_level(level);
         assert(units > previous && units >= brightness::kMinUnits && units <= brightness::kMaxUnits);
         previous = units;
-        uint8_t report[brightness::kReportBytes];
-        brightness::encode_report(units, report);
-        assert(brightness::decode_report(report) == units);
         assert(brightness::level_for_units(units) == level);
     }
     assert(brightness::units_for_level(9u) == brightness::kMaxUnits);
@@ -508,9 +476,9 @@ void test_brightness_levels() {
     // The slider never switches the backlight off.
     assert(brightness::level_for_units(0u) == 1u);
     assert(brightness::level_for_units(brightness::kMinUnits) == 1u);
-    assert(brightness::level_for_units(0xffffu) == 9u);
+    assert(brightness::level_for_units(~0u) == 9u);
     uint32_t last = 1u;
-    for (uint32_t units = 0u; units <= 0xffffu; ++units) {
+    for (uint32_t units = 0u; units <= brightness::kMaxUnits + 1000u; ++units) {
         const uint32_t level = brightness::level_for_units(units);
         assert(level >= last && level <= last + 1u);
         last = level;
@@ -535,7 +503,7 @@ int main() {
     test_panel();
     test_backlight();
     test_battery_report();
-    test_brightness_descriptor();
+    test_brightness_fixed_point();
     test_brightness_levels();
     test_pins();
     std::printf("uconsole host tests: OK\n");

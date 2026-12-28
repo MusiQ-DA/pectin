@@ -690,63 +690,61 @@ not turn the scan direction. **Set Rotation back to Standard** if it was set to
   hot-plug thread. Set `fixed_timing = true` so `set_digital_out_mode` rejects
   size changes.
 - The existing mode table publication (`DisplayAttributes`, `TimingElements`,
-  `ColorElements`, `IODisplayEDID`) is reused. For a built-in panel, evaluate
-  `external=false` and the appropriate `primary` value against WindowServer's
-  behavior on 26B131; keep the current external-style properties as a
-  fallback if internal-panel mode introduces clamshell/lid behavior. Verify
-  `DisplayCount=1`, `DisplayWidth/Height`, `DPTimingModeId`, and
-  `GetDigitalOutState=1`.
+  `ColorElements`, `IODisplayEDID`) is reused. The panel is published with
+  `external=false` and `primary=0`, so macOS treats it as the built-in display.
 - `RequestPowerChange` (selector 12) / blanking must turn the panel off/on via
   DCS `0x28`/`0x10` plus backlight off/on. Today it only switches the backlight.
 
 ### Brightness
 
-Status: implemented and host-tested, not yet tested on a uConsole.
+Status: implemented and host-tested, not yet tested on a uConsole. The earlier
+HID version was: the slider worked, but the brightness keys only with Control.
 
-`drivers/display/brightness_uconsole.cpp` publishes `PectinDisplayBrightness`, an
-`IOHIDDevice` that follows the USB Monitor Control class: usage `0x80/0x01` with
-one 16-bit feature element, VESA Virtual Controls Brightness (`0x82/0x10`).
+`drivers/display/brightness_uconsole.cpp` publishes `PectinBacklight`, an
+`IOService` that acts as the backlight of a built-in panel.
 
 This is the path on 26B131, found by disassembly:
 
-1. The slider and the brightness keys go through DisplayServices to
-   corebrightnessd. For a display managed by SkyLight it needs `MinNits` and
-   `MaxNits` capabilities.
-2. SkyLight and QuartzCore pass the target in nits with the frame swap to
+1. ControlCenter handles the brightness keys. It treats the uConsole's keyboard
+   as built in, and for such a keyboard it only looks for a built-in display
+   with a brightness control. Holding Control selects another display.
+2. The slider and the keys go through DisplayServices to corebrightnessd. For a
+   display managed by SkyLight it needs `MinNits` and `MaxNits` capabilities.
+3. SkyLight and QuartzCore pass the target in nits with the frame swap to
    IOMobileFramebuffer.framework.
-3. That framework only acts if it has bound a control from
-   BrightnessControl.framework to the framebuffer. For an external display the
-   control's container ID must equal `DisplayContainerID`.
-4. BrightnessControl's HID back end matches usage `0x80/0x01` and reads
-   `kUSBContainerID`. `PectinDisplayBrightness` carries the UUID that the
-   framebuffer already has.
-
-`external` and `primary` therefore stay as they are.
+4. That framework only acts if it has bound a control from
+   BrightnessControl.framework to the framebuffer. A control that describes
+   itself as built in binds to the framebuffer with `external` false.
+5. BrightnessControl's backlight back end matches services with the property
+   `backlight-control`. It reads the range and the level from
+   `IODisplayParameters` and sets `brightness-nits`, a 16.16 fixed-point number.
 
 **Alternatives.**
 
+- A USB Monitor Control `IOHIDDevice` bound through `DisplayContainerID`. It
+  keeps the panel external, so the brightness keys do nothing without Control.
+  It was replaced.
+- Making macOS see the keyboard as external. The panel really is built in, and
+  how ControlCenter classifies the keyboard is not fully known.
 - The `SPLCSetBrightness` and `SPLCGetBrightness` selectors (66 and 67) are not
-  part of this path. Their uConsole mapping is gone and they behave as on the
-  Pi 5 again.
-- The backlight back end (`IODisplayParameters`, `backlight-control`) describes
-  itself as built in, and has no container ID. It binds only to a framebuffer
-  with `external` false, which also changes how macOS treats the panel and may
-  turn on clamshell behavior.
+  part of this path and behave as on the Pi 5.
 - The paravirtual back end starts only when macOS sees a virtual machine. Pectin
   reports `kern.hv_vmm_present` as 0 to WindowServer and to the brightness
   service, see [runtime.md](runtime.md).
 
+**Lid.** The uConsole has no lid sensor and Pectin publishes no
+`AppleClamshellState`, so nothing should trigger lid behavior.
+
 **Scale.** The panel's luminance has not been measured. The range of 16 to 500
 nits is nominal: 500 is what QuartzCore assumes when a display does not state
-its maximum, and the levels in between follow the OCP8178 table. macOS writes
-hundredths of a nit, and the driver picks the nearest of levels 1 to 9. The
+its maximum, and the levels in between follow the OCP8178 table. The driver
+picks the nearest of levels 1 to 9. The
 slider never reaches level 0, so it cannot switch the backlight off. After
 blanking, the level that the user chose comes back.
 
 **Open.** Whether WindowServer binds the control on the uConsole, and how nine
-steps look during a fade. `hidutil list` and `ioreg -c IOHIDDevice` should show
-the device, and the startup log shows `bright get` and `bright set` on the first
-read and write.
+steps look during a fade. `ioreg -r -c PectinBacklight` should show the service,
+and the startup log shows `bright set` on the first write.
 
 ## Keyboard, trackball and special buttons
 

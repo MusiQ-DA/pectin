@@ -30,16 +30,6 @@
         "kSlotPowerProviderOpen": [272, "___cxa_pure_virtual"]
       }
     },
-    "__ZTV11IOHIDDevice": {
-      "count": 334,
-      "constant": "kVtableSlotsIOHIDDevice",
-      "methods": {
-        "kSlotHidDeviceGetWorkLoop": [215, "__ZNK9IOService11getWorkLoopEv"],
-        "kSlotHidDeviceNewReportDescriptor": [284, "___cxa_pure_virtual"],
-        "kSlotHidDeviceGetReport": [286, "__ZN11IOHIDDevice9getReportEP18IOMemoryDescriptor15IOHIDReportTypej"],
-        "kSlotHidDeviceSetReport": [287, "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej"]
-      }
-    },
     "__ZTV19AppleUSBAudioEngine": {
       "count": 435,
       "methods": {
@@ -279,6 +269,7 @@
       "methods": {
         "kSlotGetMetaClass": [7, "__ZNK9IOService12getMetaClassEv"],
         "kSlotFree": [22, "__ZN9IOService4freeEv"],
+        "kSlotSetProperties": [100, "__ZN15IORegistryEntry13setPropertiesEP8OSObject"],
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],

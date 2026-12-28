@@ -2484,8 +2484,10 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     kpi_IORegistryEntry_setPropStr(mfb, "DisplayContainerID", uuid);
     // On 26B131 a nonzero "primary" selects secondary internal panel settings.
     // Both HDMI ports are external. Their UUIDs and DisplayIDs distinguish them.
+    // The uConsole's own panel is built in, so the brightness keys and the
+    // backlight service in brightness_uconsole.cpp apply to it.
     kpi_IORegistryEntry_setPropU64(mfb, "primary", 0u, 32u);
-    kpi_IORegistryEntry_setPropBool(mfb, "external", true);
+    kpi_IORegistryEntry_setPropBool(mfb, "external", d.secondary || !uconsole::present());
     kpi_IORegistryEntry_setPropBool(mfb, "dfr", false);
     kpi_IORegistryEntry_setPropBool(mfb, "AppleTV", false);
     kpi_IORegistryEntry_setPropBool(mfb, "NormalModeActive", true);
