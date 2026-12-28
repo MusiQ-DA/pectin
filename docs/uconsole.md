@@ -128,6 +128,10 @@ GPIO8 as an input at probe time and can confirm it by reading DCS register
 pin cycled as an output. Keep support for both tables; default to the old
 panel sequence for this unit and verify the DCS read on hardware.
 
+DSI1 shares its MIPI block (`0x138000`) and D-PHY with the CAM1 port. The camera
+driver selects CSI mode in that block when it probes, which stops the D-PHY and
+turns the panel black, so it skips CAM1 on the uConsole. CAM0 is still probed.
+
 ## Board detection and pin ownership
 
 Add a small `uconsole` platform module (`platform/bcm2712/uconsole.*`) with

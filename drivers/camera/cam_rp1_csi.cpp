@@ -17,6 +17,7 @@
 #include "rp1.hpp"
 #include "platform.hpp"
 #include "uart_log.hpp"
+#include "uconsole.hpp"
 #include "vma2_kpi.hpp"
 
 namespace pectin::cam {
@@ -605,6 +606,9 @@ void camera_probe_thread(void *arg) noexcept {
         platform::ScopedIoLock guard(s->lock);
         if (!map_shared_rp1(*s)) return;
         for (uint32_t p = 0; p < kNumCamPorts; ++p) {
+            /* The uConsole panel is on DSI1, which shares CAM1's MIPI block and
+             * D-PHY. Selecting CSI there takes the D-PHY away from the panel. */
+            if (p == 1u && uconsole::present()) continue;
             probe_single_port_locked(*s, p);
             if (s->ports[p].probe.id != SensorId::None) setup_port_irq_locked(*s, p);
         }
