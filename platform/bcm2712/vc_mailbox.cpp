@@ -560,13 +560,15 @@ bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
     return property::single(call_property, request);
 }
 
-bool set_usb_power(bool on) noexcept {
+bool set_usb_power(bool on, uint32_t &tag_status, uint32_t &state) noexcept {
     /* USB has no SET_DOMAIN_STATE domain. Linux's raspberrypi-power also uses
-     * the older SET_POWER_STATE with device 3 for it. Bit 1 of the reply means
-     * that the device does not exist. */
-    constexpr uint32_t set_power_state = 0x00028001u, usb = 3u, wait = 2u;
-    property::Tag<2> request(set_power_state, usb, (on ? 1u : 0u) | wait);
-    return property::single(call_property, request) && (request.data[1] & 3u) == (on ? 1u : 0u);
+     * the older SET_POWER_STATE with device 3 for it. */
+    constexpr uint32_t set_power_state = 0x00028001u, usb = 3u;
+    property::Tag<2> request(set_power_state, usb, on ? 1u : 0u);
+    const bool sent = property::single(call_property, request);
+    tag_status = request.status;
+    state = request.data[1];
+    return sent;
 }
 
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,

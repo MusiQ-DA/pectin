@@ -229,7 +229,7 @@ void debug_event(const char *label, uint32_t a, uint32_t b) noexcept {
     static uint32_t events = 0u;
     if (!g.lock || !label) return;
     platform::ScopedIoLock held(g.lock);
-    if (events >= 60u) return;
+    if (events >= 90u) return;
     ++events;
     char line[64];
     size_t pos = 0u;

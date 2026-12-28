@@ -202,6 +202,7 @@ struct State {
     uint32_t finished_head, finished_count;
     uint32_t signalled;       /* also the address the worker sleeps on */
     uint32_t port_changed;
+    uint32_t inputs;          /* interrupt transfers reported so far */
     uint32_t errors;          /* transfer errors reported so far */
     CustomMetaClass provider_meta, controller_meta, port_meta;
     uint64_t *provider_methods, *controller_methods, *port_methods;
@@ -388,6 +389,11 @@ void settle(unsigned channel) noexcept {
         p.due_us = (now_usec() / kPollFloorUs) * kPollFloorUs + p.period_us;
         return;
     case Status::Stall:
+        if (g->errors < 8u) {
+            ++g->errors;
+            trace("usb: stall", (static_cast<uint32_t>(p.target.address) << 8) | p.target.endpoint,
+                  control ? *reinterpret_cast<const uint32_t *>(setup_of(p.queue[p.head])) : 0u);
+        }
         p.halted = !control;
         return finish(p, kPipeStalled);
     case Status::Babble:
@@ -413,8 +419,15 @@ void settle(unsigned channel) noexcept {
     moved(p, channel, result.actual);
     if (control) p.toggle = result.next;
     if (result.actual == p.chunk && p.done < total) return; /* more to come */
-    if (control) p.stage = Stage::Status;
-    else finish(p, kIOReturnSuccess);
+    if (control) {
+        p.stage = Stage::Status;
+        return;
+    }
+    if (g->inputs < 6u) {
+        ++g->inputs;
+        trace("usb: input", (static_cast<uint32_t>(p.target.address) << 8) | p.target.endpoint, p.done);
+    }
+    finish(p, kIOReturnSuccess);
 }
 
 void stop_channel(Pipe &p) noexcept {
@@ -592,6 +605,7 @@ IOReturn set_route(AppleUSBHostController *, uint16_t address, uint32_t speed, u
         }
     }
     g->routes[address] = route;
+    if (address) trace("usb: device", address, (speed << 16) | (route.hub << 8) | route.port);
     return kIOReturnSuccess;
 }
 
@@ -970,7 +984,11 @@ bool start_controller(IOService *provider) noexcept {
 
 /* Returns the step that failed, or 0. */
 uint32_t bring_up() noexcept {
-    if (!mbox::set_usb_power(true)) return 1u;
+    /* As on Linux, the reply does not decide: the controller stays accessible
+     * after its power is requested off. present() has the last word. */
+    uint32_t status = 0u, state = 0u;
+    const bool sent = mbox::set_usb_power(true, status, state);
+    trace(sent ? "usb: power" : "usb: power refused", status, state);
     if (!g->bus.mmio.map(kRegisters, 0x10000u)) return 2u;
     if (!g->host.present()) return 3u;
     if (!allocate_bounce()) return 4u;

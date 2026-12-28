@@ -157,7 +157,8 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out,
 const uint8_t *full_edid(uint32_t port) noexcept;
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept;
-bool set_usb_power(bool on) noexcept;  // the internal DWC2 controller
+// The internal DWC2 controller. Reports the firmware's reply for diagnostics.
+bool set_usb_power(bool on, uint32_t &tag_status, uint32_t &state) noexcept;
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
                     uint32_t *actual_hz = nullptr) noexcept;
 bool get_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept;
