@@ -405,6 +405,18 @@ bool read_pek(bool &press, bool &release) noexcept {
     return true;
 }
 
+void enable_speaker() noexcept {
+    if (!g.present) return;
+    const uint32_t bit = kRioBit(kPaEnablePin);
+    g.rio.wr32(kRioSetAlias + kRioOut, bit);
+    g.rio.wr32(kRioSetAlias + kRioOe, bit);
+    const uint32_t pad = g.pads.rd32(kPadOff(kPaEnablePin));
+    g.pads.wr32(kPadOff(kPaEnablePin), pad & ~kPadOutDisable);
+    const uint32_t ctrl = g.control.rd32(kGpioCtrlOff(kPaEnablePin));
+    g.control.wr32(kGpioCtrlOff(kPaEnablePin), (ctrl & 0xfe0u) | kCtrlFuncselGpio);
+    platform::dsb_sy();
+}
+
 bool power_off() noexcept {
     if (!g.present) return false;
     return updateReg(axp228::kRegOffCtrl, axp228::kOffCtrlPowerOff, axp228::kOffCtrlPowerOff);
