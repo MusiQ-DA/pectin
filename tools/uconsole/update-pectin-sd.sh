@@ -82,21 +82,30 @@ if [[ $MOUNTED -eq 1 ]]; then
     sync
 else
     # macOS sometimes refuses to mount the Pectin FAT32 EFI partition even
-    # after fsck_msdos. mtools edits the filesystem in place without mounting.
+    # after fsck_msdos. Copy the partition to a temporary file, edit it with
+    # mtools, then write it back with dd (no block-device access in mtools).
     command -v mcopy >/dev/null 2>&1 || die "BOOT mount failed and mtools is not installed (brew install mtools)"
-    echo "==> BOOT mount failed; updating with mtools (sudo required)"
+    echo "==> BOOT mount failed; updating a temporary image with mtools (sudo required)"
     export MTOOLS_SKIP_CHECK=1
-    dev="/dev/$BOOT_PART"
-    sudo mcopy -o -i "$dev" "$RUNTIME/BOOT/kernel_2712.img" ::/
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    img="$tmpdir/boot.img"
+    rdev="/dev/r$BOOT_PART"
+    diskutil unmountDisk "/dev/$DISK" >/dev/null 2>&1 || true
+    sudo dd if="$rdev" of="$img" bs=4m
+    mcopy -o -i "$img" "$RUNTIME/BOOT/kernel_2712.img" ::/
     for f in "$RUNTIME/BOOT"/bcm2712*.dtb "$RUNTIME/BOOT/armstub8-2712.bin"; do
-        sudo mcopy -o -i "$dev" "$f" ::/
+        mcopy -o -i "$img" "$f" ::/
     done
     if [[ -d "$RUNTIME/BOOT/overlays" ]]; then
-        sudo mmd -i "$dev" ::/overlays 2>/dev/null || true
+        mmd -i "$img" ::/overlays 2>/dev/null || true
         for f in "$RUNTIME/BOOT/overlays"/*.dtbo; do
-            [[ -f "$f" ]] && sudo mcopy -o -i "$dev" "$f" ::/overlays/
+            [[ -f "$f" ]] && mcopy -o -i "$img" "$f" ::/overlays/
         done
     fi
+    sudo dd if="$img" of="$rdev" bs=4m conv=fsync
+    rm -rf "$tmpdir"
+    trap - EXIT
 fi
 
 if [[ $BUNDLE -eq 1 ]]; then
