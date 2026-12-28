@@ -47,7 +47,12 @@ done
 [[ -f "$RUNTIME/BOOT/kernel_2712.img" ]] || die "missing $RUNTIME/BOOT/kernel_2712.img"
 
 if [[ -z "$DISK" ]]; then
-    DISK=$(diskutil list 2>/dev/null | awk '/Built In SDXC Reader/ {print $1; exit}')
+    for dev in $(diskutil list 2>/dev/null | awk '/^\/dev\/disk[0-9]+ \(/ {print $1}'); do
+        if diskutil_info=$(diskutil info "$dev" 2>/dev/null) && grep -qE 'Device / Media Name:.*SDXC Reader|Protocol:.*Secure Digital' <<<"$diskutil_info"; then
+            DISK=${dev#/dev/}
+            break
+        fi
+    done
     [[ -n "$DISK" ]] || die "SD card not found; insert it or pass --disk diskN"
 fi
 DISK=${DISK#/dev/}
