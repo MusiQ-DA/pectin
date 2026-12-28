@@ -400,7 +400,9 @@ bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
      * write is what starts the scanout. */
     g.dma.wr32(dsi::kDmaControl, d.control);
     platform::dsb_sy();
-    const uint64_t addr = platform::phys_to_rp1_dma(phys);
+    /* Bring-up test: use the CPU physical address directly through inbound
+     * window 2 (covers the low 2 GiB) instead of the window-4 bus offset. */
+    const uint64_t addr = phys;
     logHex("fb: phys", static_cast<uint32_t>(phys));
     logHex("fb: dma", static_cast<uint32_t>(addr));
     logHex("fb: dmahi", static_cast<uint32_t>(addr >> 32));
