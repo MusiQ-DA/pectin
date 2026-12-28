@@ -335,9 +335,9 @@ Pectin's current display path is tightly coupled to BCM2712 HDMI + HVS6:
 `hdmi_kms` programs HDMI PHY/PLL/PixelValve/HVS, `display_bcm2712.cpp` owns
 the IOMobileFramebuffer class, mode table, IOAV `TimingElements`, swap
 machinery, HVS hardware cursor, direct V3D scanout, hot-plug DDC thread and
-HDMI audio. None of HVS/HDMI exists for the uConsole panel, but the RP1 DSI
-block has its own DMA engine that reads a linear DRAM framebuffer directly and
-scans it out over MIPI DSI. That is actually simpler than HDMI:
+HDMI audio. The uConsole's panel uses none of the HDMI hardware. The RP1 DSI
+block has its own DMA engine, which reads a linear framebuffer from memory and
+sends it to the panel:
 
 - Keep the **generic** parts of `display_bcm2712.cpp`: the
   `PectinMobileFramebuffer` class/vtable, `PectinMobileFramebufferUserClient`,
@@ -347,22 +347,17 @@ scans it out over MIPI DSI. That is actually simpler than HDMI:
   `set_mode(timing, fb_pa, stride)`, `present(front_index)`, `blank(bool)`,
   `set_brightness(level)`, `vsync_irq()`.
 - Existing HDMI/HVS remains the backend on Pi 5/CM5/500+. On uConsole, select
-  the DSI backend early in `register_display()` and **do not** touch HVS,
-  HDMI, DDC/EDID mailbox or the HDMI hot-plug thread.
+  the DSI backend early in `register_display()` and **do not** touch HDMI, the
+  DDC/EDID mailbox or the HDMI hot-plug thread. The HVS composes into memory
+  there, see "Hardware cursor".
 - **Keep Pectin's V3D direct-to-scanout path** (`enable_dual_presentation`,
   `direct_acquire`, `direct_finish`): WindowServer renders straight into the
-  DSI scanout buffer through V3D, and a flip only updates the DSI DMA address.
+  desktop buffer through V3D, and a flip asks for a new composition.
   Only the HVS-specific part of `scanout_flip_for_display` is replaced by the
   DSI backend. A full-frame CPU copy path is kept only as a bring-up/diagnostic
   fallback (see "Performance budget").
-- **Replace the HVS hardware cursor plane with a V3D GPU cursor.** The RP1
-  DSI path has no cursor/overlay plane of its own (see "Hardware cursor" below),
-  so the cursor is composited by V3D hardware into the scanout buffer using
-  only the old/new cursor rectangles. Keep Pectin's upstream cursor parsing,
-  scaling, clipping and premultiplication (`cursor::Update`/`Snapshot`); only
-  the final "commit plane" step changes from an HVS display-list write to a
-  small GPU overlay job. No CPU pixel loop and no full-frame copy on cursor
-  movement.
+- **Keep the HVS cursor plane.** The HVS composes the desktop and the cursor
+  into memory, and the RP1 DSI DMA reads the result (see "Hardware cursor").
 - Firmware display services are not required. Allocate the scanout buffer with
   pectin's contiguous DRAM allocator (`ScanoutStorage` /
   `platform::UncachedDmaRegion`, 64-byte aligned stride) instead of
@@ -384,30 +379,25 @@ copies.
 | Path | Memory passes per frame | CPU per frame | Notes |
 | --- | --- | --- | --- |
 | Conservative (WindowServer surface + CPU copy to scanout + cache clean + DSI DMA read) | ~4–5 passes (~0.9–1.1 GB/s) | full-frame copy + cache clean/invalidate (~0.5–1.5 ms) | Works, but wastes CPU, cache and power and adds latency; cursor-only updates can force full-frame work. |
-| Direct V3D scanout + DSI DMA (target) | 2 passes (GPU write to scanout buffer + DSI DMA read, ~440 MB/s) | none for the frame; cursor is a tiny V3D overlay job | Same mechanism Pectin already uses on HDMI; no full-frame copy. |
-| Direct scanout + WindowServer rotation 90° | +1 GPU pass (~660 MB/s total) | none | Rotation is composited by WindowServer/V3D directly into the scanout buffer. |
+| Direct V3D scanout + DSI DMA | 2 passes (GPU write to scanout buffer + DSI DMA read, ~440 MB/s) | none for the frame | No cursor and a portrait desktop. Used when the composition below is unavailable. |
+| Direct V3D scanout + HVS/MOP composition + DSI DMA (chosen) | 4 passes (GPU write, HVS read, MOP write, DSI DMA read, ~880 MB/s) | one short interrupt and a thread wake-up | Landscape desktop with a cursor. A cursor-only change costs the last three passes. Nothing is composed while nothing changes. |
+| Direct scanout + WindowServer rotation 90° | 2 passes, more if WindowServer needs an intermediate picture | none | Not chosen: it leaves the cursor unsolved. |
 
 Consequences for the design:
 
 - **Do not disable direct scanout on uConsole.** The direct path is not tied to
   HVS: it hands WindowServer a linear BGRA DRAM buffer through
   `ScanoutBuffer`/`direct_acquire`, V3D renders into it, and the backend only
-  has to "show buffer N". For DSI that means writing the DMA address/stride
-  shadow for buffer N and confirming the flip on the frame-start IRQ. Keep
+  has to "show buffer N". Here that means composing from buffer N. Keep
   `enable_dual_presentation` working so WindowServer negotiates this path.
-- **Do not do a full-frame CPU copy on cursor movement.** Use the V3D GPU
-  cursor described in "Hardware cursor": it restores/saves only the old and
-  new cursor rectangles and blends the cursor with V3D hardware. The work is a
-  few KiB per move instead of 3.5 MiB, and it keeps the upstream cursor math
-  and direct-scanout tuning.
+- **No CPU copy on cursor movement.** A cursor move composes the whole frame
+  again, but in the HVS and the MOP, at most once per frame of the panel.
 - **Keep double buffering.** DSI DMA reads the buffer continuously. Flip by
   updating the shadowed DMA address at frame start so the panel never scans a
   buffer being drawn. Single-buffer mode is a bring-up fallback only.
-- **Rotation costs one extra GPU pass, not a CPU copy.** If macOS rotates the
-  display, WindowServer's rotated composite still goes directly into the DSI
-  scanout buffer. That is ~660 MB/s of DRAM traffic, still small for CM5; the
-  fallback V3D rotation pass has the same cost.
-- **DSI DMA is the only extra DRAM consumer.** At 221 MB/s it is well below
+- **Rotation costs no pass of its own.** The composition for the cursor
+  rotates as well.
+- **DSI DMA is the only consumer with a deadline.** At 221 MB/s it is well below
   the RP1 PCIe link and LPDDR4X limits. Watch `DPI_DMA_PANICS`/underflow
   counters during bring-up to confirm there is no starvation when the CPU/GPU
   are busy.
@@ -425,9 +415,9 @@ lose performance or responsiveness compared with upstream Pectin:
 | --- | --- | --- |
 | Boot medium (dual boot) | Running macOS from a microSD card makes app launches, Spotlight, swap and boot much slower than the NVMe that Ubuntu uses. | Treat microSD as bring-up only. Use a USB SSD or, once the Ubuntu backup/restore path is proven, a dedicated NVMe for macOS. Keep Ubuntu on NVMe and macOS on a fast separate drive if possible. |
 | Direct-present negotiation | If `enable_dual_presentation` fails on the DSI backend, WindowServer falls back to a full-frame V3D TFU copy every frame (~2 extra passes, ~440 MB/s plus a GPU job per frame). | Log and verify the direct path is active on uConsole; make the fallback a diagnostic mode with an explicit counter/property. |
-| Rotation | If macOS does not rotate IOMobileFramebuffer displays, the fallback V3D rotation pass adds a full-frame GPU read+write per frame and may disable direct scanout. | Prefer WindowServer rotation; verify with the direct path active. If a V3D rotation pass is required, keep it as a single GPU pass into the scanout buffer and measure frame pacing. |
-| HiDPI / scaling | Pectin advertises 2× HiDPI modes. A 720×1280 panel at 2× canvas (1440×2560) quadruples compositing pixels and can force GPU scaling/copy paths. | Default to 1:1 720×1280 (native 1×), verify WindowServer's chosen canvas and `SetCanvasSize`; only enable 2× HiDPI if the user selects it, and measure GPU cost. |
-| GPU cursor load | A high-rate pointer can trigger many tiny V3D jobs; cursor jobs share the GPU with WindowServer and can add latency or keep clocks high. | Coalesce to one cursor composite per frame, priority-queue cursor work, measure latency and GPU busy time under load. |
+| Composition bandwidth | HVS and MOP add up to ~440 MB/s in short bursts, which could starve the DSI DMA. | The DSI DMA keeps its raised priority. Watch its underflow flags with the GPU, NVMe and USB busy. |
+| HiDPI / scaling | Pectin advertises 2× HiDPI modes. A 1280×720 desktop at 2× canvas (2560×1440) quadruples compositing pixels and can force GPU scaling/copy paths. | Default to 1:1 1280×720 (native 1×), verify WindowServer's chosen canvas and `SetCanvasSize`; only enable 2× HiDPI if the user selects it, and measure GPU cost. |
+| Cursor load | A trackball can report more often than the panel shows frames. | Requests only set a flag. One composition per panel frame shows the latest state. |
 | DSI DMA bandwidth/QoS | RP1 DSI DMA reads ~221 MB/s continuously; heavy GPU/NVMe/USB traffic could starve it and cause underflow/tearing. | Use Linux's QOS/high-water values initially, keep 64-byte-aligned stride, watch `DPI_DMA_PANICS`/underflow counters under combined load, tune high-water/QOS if needed. |
 | AXP228 bit-banged I²C | Polling battery/status with a 100 kHz bit-bang bus can spin CPU, hold a lock, or mask interrupts if done naively. | Run polling in a low-priority worker (4–10 Hz, or on AXP interrupts), keep interrupts enabled except short START/STOP critical sections, cache one snapshot, and never touch I²C inside the AppleSMC key-read path. |
 | Power-button / PEK | Polling GPIO2 at high rate wakes the CPU; I²C in the ISR would block. | Use the RP1 GPIO/MSI interrupt to wake a worker; no polling in steady state; decode PEK edges and debounce in the worker. |
@@ -440,76 +430,82 @@ lose performance or responsiveness compared with upstream Pectin:
 
 ### Hardware cursor
 
-**Hardware constraint.** The uConsole panel is driven by the RP1 DSI1 DMA
-engine, which scans a single linear framebuffer and has no cursor, overlay or
-alpha plane. The BCM2712 HVS6 hardware cursor plane that Pectin uses on HDMI
-feeds the HDMI pixel valves only; it cannot feed RP1 DSI. There is therefore
-no display-controller cursor plane on this panel, and the upstream HVS cursor
-code path cannot be reused unchanged.
+macOS hands the pointer to the display as a separate layer, because Pectin
+reports a hardware cursor (`IOMFBSupportsGPLite`). The RP1 DSI DMA reads one
+linear buffer and has no overlay, so without further work the pointer is lost.
 
-**Chosen implementation: V3D GPU cursor.** V3D is still available on the CM5
-and is already the renderer for WindowServer. Composite the cursor with the
-GPU instead of the CPU:
+**Chosen: compose in the HVS and write the result to memory.** The BCM2712 has
+two write-back blocks that take the place of a monitor on an HVS channel. The
+MOP belongs to channel 2:
 
-1. **Reuse upstream cursor handling.** Keep `cursor::Update`/`Snapshot`
-   (`drivers/display/cursor.hpp`): 26B131 layer 3 parsing, 128×128 source
-   surface, scale up to 4, clipping/span math, straight-alpha input and
-   premultiplication. This preserves the cursor behavior tuned on the Pi 5.
-2. **Cursor bitmap BO.** Upload the premultiplied cursor image into a small
-   GPU buffer (128×128 BGRA = 64 KiB) only when the bitmap changes, not on
-   every move. The existing `Snapshot::upload` logic can fill it; cache-clean
-   that small buffer once.
-3. **Per-scanout-buffer background patch.** Each scanout buffer has a small
-   GPU-accessible patch buffer for the area under the cursor (sized for the
-   advertised maximum destination, at most 512×512 BGRA; allocate lazily for
-   the largest cursor seen if 2 MiB total is undesirable). Before drawing the
-   cursor into a buffer, copy the destination rectangle from the scanout
-   buffer into that patch with V3D TFU; on a move/bitmap change, restore the
-   old rectangle from the patch with TFU, save the new rectangle, then draw
-   the new cursor. TFU handles rectangle copies with a source/destination
-   byte offset and stride; no full-frame blit.
-4. **Blend with V3D CLE.** Add a fixed, tiny 2D pipeline (quad vertex shader +
-   fragment shader sampling the cursor BO, source-over premultiplied alpha
-   blending, no depth, scissor set to the cursor rectangle) to Pectin's
-   existing fixed-shader build (`graphics/metal/shaders/recipes.hpp` +
-   `compile.cpp`). Emit its program words into a small generated header that
-   the kernel build includes, like the other fixed pipelines. Submit it as a
-   driver-internal V3D job targeting the scanout buffer BO
-   (`v3d::map_screen_buffer`), owned by the kernel, using the existing
-   `submit_cl`/v2 queue machinery. If embedding a shader proves too invasive
-   for the first bring-up, a CPU rectangle blend is a diagnostic fallback
-   only, not the target path.
-5. **Ordering, coalescing and latency.** Apply the cursor overlay to the back
-   scanout buffer after the WindowServer GPU job that drew that buffer completes
-   (`direct_finish`/seqno wait), then flip on the DSI frame-start IRQ. A
-   cursor-only update runs the small restore/save/blend job and flips at the
-   next frame boundary without re-rendering the desktop. **Coalesce cursor
-   updates to at most one composite per display frame**: keep the latest
-   cursor position/bitmap and apply it once before the next vblank flip; do
-   not submit a V3D job per HID report (a 100–1000 Hz trackball/mouse must not
-   become 100–1000 GPU jobs per second). Give the cursor job a priority slot
-   in the V3D queue so unrelated client jobs cannot stall the pointer behind a
-   long 3D/compute job; it still waits only for the desktop job on the same
-   buffer. Measure cursor latency under GPU load and compare with the HVS path;
-   if V3D queue latency is unacceptable, revisit the CPU rectangle fallback as
-   a bounded emergency path.
-6. **Per-buffer cursor state.** When WindowServer renders a new desktop frame
-   into a buffer, its pixels overwrite any previous cursor there: mark that
-   buffer's cursor overlay invalid, then save the background under the current
-   cursor rectangle and draw the cursor before flipping. When only the cursor
-   moves, restore the old rectangle in the back buffer from its saved patch,
-   save/draw the new rectangle, and flip. The front buffer is never modified
-   while DSI DMA scans it.
-7. **Cache and coherency.** The cursor BO upload is the only CPU-written
-   cursor memory (clean once). All rectangle restores/saves and blending are
-   GPU operations writing the scanout BO, matching the direct-scanout
-   coherency model; verify DSI DMA sees the GPU writes without stale lines.
+```
+desktop (1280×720) ─┐
+                    ├─ HVS channel 2 ─ MOP ─ one of two buffers (720×1280) ─ RP1 DSI DMA ─ panel
+cursor ─────────────┘   (mirrors)      (transposes)
+```
 
-Cost per cursor move is bounded by the cursor rectangles (for a typical
-128×128 cursor, a few tens of KiB of GPU copy/blend), not by the 3.5 MiB
-frame, and it adds no CPU pixel work or full-frame bandwidth. This is the
-closest hardware-accelerated equivalent to the upstream HVS cursor that the
-RP1 DSI path allows.
+This keeps the display list, the cursor plane, its scaling and its clipping
+from the HDMI path ([hvs_plane.hpp](../drivers/display/hvs_plane.hpp),
+[cursor.hpp](../drivers/display/cursor.hpp)). It also solves the rotation, see
+below. Geometry, register words and buffer states are in
+[writeback.hpp](../drivers/display/writeback.hpp), which has host tests. The
+register access is in
+[writeback_engine.hpp](../drivers/display/writeback_engine.hpp) and the thread
+in [compositor_uconsole.hpp](../drivers/display/compositor_uconsole.hpp).
+
+Rules of the composition thread:
+
+- Desktop flips, cursor changes and software-drawn frames only set a request.
+  The thread takes all of them at once, at most once per frame of the panel.
+- Before WindowServer owns the display, the thread composes ten times a second.
+  Whoever draws in the boot framebuffer does not announce it.
+- It writes a buffer only after the DSI DMA has taken the other one, and gives
+  the DSI DMA a new address only after the MOP has finished.
+- The MOP's interrupt (bit 1 of the display interrupt controller) ends the
+  wait. The thread also looks at the busy bit every 5 ms, so a lost interrupt
+  delays a frame instead of dropping it. After 30 ms it aborts the frame.
+- WindowServer gets its old desktop buffer back when the next composition
+  begins, since from then on nothing reads it.
+
+Alternatives:
+
+| Alternative | Why not |
+| --- | --- |
+| Cursor drawn by V3D into the desktop buffer | Needs a shader inside the kernel, saved background per buffer and a place in the GPU queue, where long jobs delay the pointer. Moves less memory per cursor change. Does not rotate. |
+| Cursor drawn by WindowServer | Every pointer move draws the desktop again, and it departs from what macOS does on other displays. |
+| Composition on the CPU | A full frame of uncached reads and writes on every change. |
+| MOPLET, the second write-back block | Shares channel 1 with the second HDMI output and needs a routing change. |
+
+Tradeoffs:
+
+- About 440 MB/s of additional memory traffic when every frame changes: 221 to
+  read the desktop and 221 to write the result. None while nothing changes.
+- Up to one frame (17 ms) of additional latency for the desktop and the cursor.
+- 7 MiB for the two output buffers.
+
+**Failures.** Before macOS learns the shape of its display, the driver composes
+one frame with a colored pixel in each corner and checks that all four arrive in
+the right place. Nothing of this reaches the panel, which starts later. This is
+a self-test at boot, which Pectin otherwise avoids. It is needed because the
+shape cannot change afterwards and a wrong guess would leave a black panel. If
+the test fails, the driver publishes the portrait 720×1280 display and the DSI
+DMA reads the desktop directly, without a cursor.
+
+If compositions fail later, the panel keeps the last good frame. After three
+failures in a row the driver waits a second before each new attempt, and
+WindowServer keeps running meanwhile. The driver does not switch to the portrait
+shape while macOS runs, so a permanent failure looks like a frozen picture.
+
+**Clocks.** Without a monitor, the firmware may leave the HVS at an idle clock.
+The driver sets the display clock to its maximum through the mailbox, as the
+HDMI driver does, before it touches the HVS or the MOP. If the mailbox refuses
+and reports no running clock, it does not touch them. Linux also keeps the core
+clock at 500 MHz or more during display changes. Pectin does not request that
+here, because its mailbox interface has no core clock setting.
+
+Not yet confirmed on hardware: that the clock request is enough without a
+monitor, the interrupt, the start address of a plane that is read upwards, the
+direction on the panel, and the behavior of the DSI DMA under this load.
 
 ### Clocks and D-PHY
 
@@ -613,19 +609,14 @@ sequence when coming from off.
 
 ### Framebuffer, swap and vsync
 
-- Fixed single mode 720×1280 @ ~60 Hz (exact timing above), BGRA8888, stride
-  2880, frame size 3,686,400 bytes. Allocate two scanout buffers (7 MiB total)
-  from contiguous uncached DMA memory; keep a single-buffer fallback.
-- Reuse the existing swap/user-client machinery. In the fast path,
-  WindowServer/V3D renders directly into the back scanout buffer
-  (`direct_acquire`), the software cursor is composited into the same buffer
-  after the GPU job completes, and `dsi_present(index)` writes the DMA
-  address/stride for the new front buffer. The DMA address update is shadowed
-  and takes effect at the next frame boundary; confirm the flip on the DSI
-  frame-start IRQ and update `vbl_seq`/`vbl_ts_ticks` so `SwapWait` and
-  `VSync` notifications work exactly as with HVS EOF. A diagnostic
-  composited-surface copy path can be selected with a boot argument while
-  bringing up the panel.
+- One fixed mode of 1280×720 at ~59.9 Hz, BGRA8888, stride 5120, 3,686,400
+  bytes. Two desktop buffers for WindowServer and two portrait output buffers
+  (stride 2880, the same size) for the panel. Without the composition, one mode
+  of 720×1280 with stride 2880 in the same desktop buffers.
+- WindowServer/V3D renders directly into the back desktop buffer
+  (`direct_acquire`). A flip selects this buffer and requests a composition.
+  The composition thread then writes the DMA address of the finished output
+  buffer. That address is shadowed and takes effect at the next frame boundary.
 - Route the MIPI1 interrupt through RP1 MSI to a handler analogous to
   `hvs_eof_irq_handler`: clear the DMA IRQ flags, log underflow (`DPI_DMA_PANICS`)
   at a bounded rate, advance vblank counters, wake the existing
@@ -638,31 +629,34 @@ sequence when coming from off.
   (`cpu_cache_clean_inv` after CPU-drawn boot frames); RP1 DSI DMA reads the
   same physical memory through the inbound window. Verify with a moving test
   pattern and underflow counters.
-- Cursor: `hvs_cursor_ready` remains false and the HVS cursor init is
-  skipped. The DSI backend consumes WindowServer's cursor surface/position
-  updates and composites the cursor into the scanout buffer with the V3D GPU
-  cursor path above (TFU rectangle save/restore + fixed CLE blend pipeline),
-  synchronized with the desktop GPU job and vblank. WindowServer compositing
-  the cursor into its desktop surface is a last-resort fallback, not the
-  target path.
+- Cursor: `hvs_cursor_ready` remains false, because no HVS channel feeds a
+  monitor. `commit_planes_locked()` requests a composition instead of arming a
+  display list.
 
 ### Rotation
 
-The panel is physically 720×1280 portrait; the uConsole is used landscape.
-First version: advertise the native 720×1280 mode and rely on macOS display
-rotation (System Settings → Displays → Rotation 90°) so WindowServer rotates
-its composited frame before the swap copy. This requires no extra GPU pass and
-works with the software cursor. Verify that IOMobileFramebuffer displays offer
-rotation on 26B131; if they do not, fall back to a V3D rotation pass from the
-composited surface into the 720×1280 scanout buffer (and keep direct scanout
-disabled). The panel's MADCTL register can flip/mirror but is not a general
-90° rotation substitute; do not rely on it for desktop rotation.
+The panel is 720×1280 portrait and its picture has to be turned clockwise by
+90°, like Linux's `fbcon=rotate:1`. macOS sees a landscape 1280×720 display and
+does not take part.
+
+The MOP can only exchange rows and columns while it writes. That is a mirror
+image at the diagonal. The HVS therefore mirrors every plane first: upside down
+for a clockwise turn, left to right for a counterclockwise one. The position of
+each plane is mirrored with its picture. `writeback::panel_turn` is the only
+place that chooses the direction.
+
+The rotation costs nothing beyond the composition that the cursor needs.
+Rotation in WindowServer (System Settings) would leave the cursor unsolved and
+make every user set it up. The panel's own MADCTL register can mirror, but does
+not turn the scan direction. **Set Rotation back to Standard** if it was set to
+90° for an earlier version.
 
 ### Modes, IOMobileFramebuffer properties and brightness
 
-- Build one `DisplayModeEntry` from the panel timing (width 720, height 1280,
-  refresh 59.9 Hz, pclk 61.02 MHz, h_blank 60, h_fp 30, h_sw 15, v_blank 26,
-  v_fp 8, v_sw 2, has-DTD flag set so IOAV receives exact porch values). Mark
+- Build one `DisplayModeEntry` from the panel timing with rows and columns
+  exchanged (width 1280, height 720, refresh 59.9 Hz, pclk 61.11 MHz, h_blank
+  26, h_fp 8, h_sw 2, v_blank 60, v_fp 30, v_sw 15, has-DTD flag set so IOAV
+  receives exact porch values). The panel itself keeps its portrait timing. Mark
   it preferred. No EDID/DDC: do not call mailbox EDID/DDC, and skip the HDMI
   hot-plug thread. Set `fixed_timing = true` so `set_digital_out_mode` rejects
   size changes.
@@ -783,8 +777,9 @@ AXP driver so audio bring-up only needs the RP1 I²S/amplifier path.
 | `drivers/display/dsi_rp1_regs.hpp` | DSI host/DMA/MIPI CFG/clock register definitions and calculations |
 | `drivers/display/dsi_rp1.hpp/.cpp` | clock/PLL/D-PHY/host/DMA bring-up and scanout |
 | `drivers/display/backlight_ocp8178.hpp` | EasyScale waveform/level table, host-testable |
-| `drivers/display/cursor_gpu.hpp/.cpp` | reuse `cursor::Snapshot`; TFU patch/restore + CLE blend job, per-buffer cursor state |
-| `drivers/display/display_uconsole.hpp/.cpp` | display backend: framebuffer, swap/vsync, brightness, V3D GPU cursor integration |
+| `drivers/display/writeback.hpp` | rotation, display list, MOP registers and buffer states, host-testable |
+| `drivers/display/writeback_engine.hpp` | HVS/MOP start, interrupt, timeout and abort |
+| `drivers/display/compositor_uconsole.hpp` | composition thread and the check at boot |
 | `drivers/sensors/smc_keys.hpp` | add AXP battery keys behind a battery-present predicate |
 
 Measure the current RX/RO/RW headroom before writing code (`./pectin-prepare
@@ -825,10 +820,10 @@ possible, read back panel ID, check underflow counters and D-PHY lock. Test both
 panel variants if available.
 
 **M3 — macOS desktop on DSI.**
-Integrate the display backend: fixed 720×1280 mode, first the diagnostic copy
+Integrate the display backend: fixed 1280×720 mode, first the diagnostic copy
 path, then the direct V3D scanout path with DSI DMA flips, vsync notifications,
-V3D GPU cursor, brightness selectors. Measure frame pacing, CPU/GPU usage,
-cursor latency under load and DMA underflows in both paths. Verify WindowServer compositing, rotation 90°,
+HVS cursor and rotation, brightness selectors. Measure frame pacing, CPU/GPU usage,
+cursor latency under load and DMA underflows in both paths. Verify WindowServer compositing, orientation,
 blank/unblank, brightness slider, sleep/wake and reboot. Confirm HDMI/HVS still
 works on Pi 5/CM5 after the refactor.
 
@@ -851,8 +846,8 @@ notes and acknowledgments.
 2. **DSI DMA address translation and cache coherency.** Confirm IOMMU5 is
    bypassed and that `phys_to_rp1_dma(fb_pa)` works for DSI DMA; verify no
    underflows or stale frames with CPU/GPU writes.
-3. **macOS rotation support on IOMobileFramebuffer.** If display rotation is
-   not offered for this IOMFB, implement the V3D rotation pass.
+3. **HVS and MOP without a monitor.** Clock, interrupt and direction need a test
+   on hardware. The log lines that begin with `mop` show each step.
 4. **Internal vs external display properties.** `external`/`primary` and
    brightness selectors (SPLC vs IODisplay) need verification on 26B131.
 5. **Kext size.** New code/tables may exceed the RX/RO windows; measure early
@@ -870,11 +865,8 @@ notes and acknowledgments.
    safe if NVMe never answers; hardware PEK long-press remains the fallback.
    EEPROM `POWER_OFF_ON_HALT=1` exists; still verify whether AXP `0x32` bit 7
    is required to cut carrier power on this unit.
-9. **GPU cursor latency and coherency.** The V3D cursor job shares the GPU
-   with WindowServer; verify priority/ordering, cursor latency under heavy GPU
-   load, absence of cursor tearing at 60 Hz and coherency of TFU/CLE writes
-   read by DSI DMA. If embedding the fixed CLE pipeline is too costly, the CPU
-   rectangle path is only a fallback.
+9. **Composition latency and bandwidth.** Measure the pointer's latency, and
+   check the DSI DMA's underflow flags with the GPU, NVMe and USB busy.
 10. **Licensing.** Keep implementation independent from GPL Linux drivers;
    document references and verify panel init tables against panel/ClockworkPi
    documentation and hardware captures.
@@ -883,6 +875,8 @@ notes and acknowledgments.
 
 - `raspberrypi/linux` rpi-6.12.y:
   - `drivers/gpu/drm/rp1/rp1-dsi/rp1_dsi.c`, `rp1_dsi_dsi.c`, `rp1_dsi_dma.c`
+  - `drivers/gpu/drm/vc4/vc4_txp.c`, `vc4_hvs.c`, `vc4_kms.c`, `vc4_plane.c`,
+    `vc4_regs.h` (MOP and HVS registers and their order)
   - `drivers/clk/clk-rp1.c`, `include/dt-bindings/clock/rp1.h`
   - `drivers/pinctrl/pinctrl-rp1.c`
   - `arch/arm64/boot/dts/broadcom/rp1.dtsi`
