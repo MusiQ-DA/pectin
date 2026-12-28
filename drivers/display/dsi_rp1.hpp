@@ -19,6 +19,7 @@ void shutdown() noexcept;
 
 /* 0..9 brightness level; 0 turns the backlight off. */
 void set_backlight(uint32_t level) noexcept;
+uint32_t backlight_level() noexcept;
 
 /* Standalone test-pattern bring-up (allocates the framebuffer). */
 bool bringup() noexcept;

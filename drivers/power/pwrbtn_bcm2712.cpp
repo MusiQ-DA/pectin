@@ -18,6 +18,8 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 #include "uconsole.hpp"
+#include "power_plane.hpp"
+#include "nvme_bcm2712.hpp"
 
 namespace pectin::pwrbtn {
 namespace {
@@ -97,6 +99,16 @@ IOHIDEvent *svc_copyEvent(void *, uint32_t type, IOHIDEvent *matching, uint32_t)
 }
 bool svc_handleStart(void *self, IOService *provider) noexcept {
     return g.wl != nullptr && kpi_pwrbtn_IOHIDEventService_handleStart(self, provider);
+}
+
+void svc_systemWillShutdown(void *self, uint32_t specifier) noexcept {
+    if (g.axp && specifier == power::will_power_off) {
+        if (nvme::is_online()) power::wait_storage_shutdown(5000u);
+        klog("[pectin:power] uConsole power-off via AXP228 OFF_CTRL\n");
+        (void)uconsole::power_off();
+        kpi_IOSleep(500u);
+    }
+    kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
 }
 
 uint64_t us_to_abs(uint64_t us) noexcept {
@@ -248,6 +260,7 @@ bool make_class() noexcept {
     set_vslot(g.vptr, kpi::kSlotPwrGetPrimaryUsagePage, svc_getPrimaryUsagePage);
     set_vslot(g.vptr, kpi::kSlotPwrGetPrimaryUsage, svc_getPrimaryUsage);
     set_vslot(g.vptr, kpi::kSlotPwrCopyEvent, svc_copyEvent);
+    set_vslot(g.vptr, kpi::kSlotSystemWillShutdown, svc_systemWillShutdown);
 
     void *obj = kpi_IOMallocData(size);
     if (!obj) return false;
@@ -339,6 +352,7 @@ bool start() noexcept {
     }
     g.started = true;
     if (!g.axp) setup_pwr_irq();
+    else if (!power::join(svc)) klog("[pectin:power] uConsole not in power plane; AXP power-off hook inactive\n");
     (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, g.poll_ms);
     klog("[pectin:power] %s published (IOHIDEventService, usage page 0x%x/0x%x, key 0x%x/0x%x)\n", kClassName,
          kHidPageConsumer, kHidUsageConsumerControl, kHidPageConsumer, kHidUsagePower);

@@ -17,6 +17,21 @@ constexpr bool stopping(uint32_t specifier) noexcept {
     return specifier == will_power_off || specifier == will_restart;
 }
 
+/* Storage drivers mark completion so the AXP228 power-off handler can wait for
+ * the NVMe shutdown notification before cutting carrier power. */
+inline volatile uint32_t storage_shutdown_complete = 0u;
+
+inline void mark_storage_shutdown() noexcept {
+    __atomic_store_n(&storage_shutdown_complete, 1u, __ATOMIC_RELEASE);
+}
+
+inline void wait_storage_shutdown(uint32_t timeout_ms) noexcept {
+    for (uint32_t i = 0u; i < timeout_ms; ++i) {
+        if (__atomic_load_n(&storage_shutdown_complete, __ATOMIC_ACQUIRE)) return;
+        kpi_IOSleep(1u);
+    }
+}
+
 } // namespace pectin::power
 
 extern "C" {

@@ -1152,6 +1152,7 @@ void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
             klog("[pectin:nvme] shutdown notification %s\n", done ? "complete" : "timed out");
         }
     }
+    if (power::stopping(specifier)) power::mark_storage_shutdown();
     kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
 }
 

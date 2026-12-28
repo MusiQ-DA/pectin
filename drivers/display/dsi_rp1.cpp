@@ -418,6 +418,8 @@ void set_backlight(uint32_t level) noexcept {
     applyBacklight(level);
 }
 
+uint32_t backlight_level() noexcept { return g.backlight_level; }
+
 bool bringup() noexcept {
     const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
     const uint32_t frame_bytes = stride * panel_cwu50::kHeight;

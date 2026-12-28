@@ -19,6 +19,8 @@
 #include <stdint.h>
 
 #include "fan_rp1.hpp"
+#include "uconsole.hpp"
+#include "axp228_regs.hpp"
 #include "nvme_bcm2712.hpp"
 #include "pwrbtn_kpi_slots.hpp"
 #include "vc_mailbox.hpp"
@@ -150,6 +152,11 @@ void put_le32(uint8_t *dst, uint32_t v) noexcept {
     dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
+void put_be16(uint8_t *dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[1] = static_cast<uint8_t>(v & 0xFFu);
+}
+
 void put_be32(uint8_t *dst, uint32_t v) noexcept {
     dst[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
     dst[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
@@ -173,8 +180,23 @@ uint32_t read_soc_temp_millic() noexcept {
     return 0u;
 }
 
+BatteryTelemetry battery_telemetry() noexcept {
+    BatteryTelemetry b{};
+    uconsole::BatterySnapshot s{};
+    if (uconsole::present() && uconsole::battery(s)) {
+        b.present = s.battery_present;
+        b.ac_present = s.ac_present;
+        b.charging = s.charging;
+        b.fg_valid = s.fg_valid;
+        b.percent = s.percent;
+        b.voltage_uv = s.voltage_uv;
+        b.current_ua = s.current_ua;
+    }
+    return b;
+}
+
 void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry &ft,
-                    SmcKeyData &out) noexcept {
+                    const BatteryTelemetry &bat, SmcKeyData &out) noexcept {
     out.key_info.data_size = def.data_size;
     out.key_info.data_type = def.data_type;
     out.key_info.data_attributes = attributes(def.kind,ft);
@@ -217,6 +239,24 @@ void fill_key_value(const KeyDef &def, uint32_t key_count, const fan::Telemetry 
             break;
         case KeyKind::FanMode:
             out.bytes[0] = ft.manual ? 1 : 0;
+            break;
+        case KeyKind::BatteryAc:
+            out.bytes[0] = bat.ac_present ? 1u : 0u;
+            break;
+        case KeyKind::BatteryVoltage:
+            put_be16(out.bytes, (bat.voltage_uv + 500u) / 1000u); // mV
+            break;
+        case KeyKind::BatteryCurrent:
+            put_be16(out.bytes, (bat.current_ua + 500u) / 1000u); // mA
+            break;
+        case KeyKind::BatteryFullCapacity:
+            put_be16(out.bytes, axp228::kBatteryDesignUah / 1000u); // 6700 mAh
+            break;
+        case KeyKind::BatteryRemainingCapacity:
+            put_be16(out.bytes, (axp228::kBatteryDesignUah / 1000u * bat.percent + 50u) / 100u);
+            break;
+        case KeyKind::BatteryStatus:
+            put_be16(out.bytes, bat.charging ? 1u : 0u);
             break;
     }
 }
@@ -292,11 +332,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     fan::Telemetry ft{};
     fan::query_telemetry(ft);
     const bool has_nvme = nvme::is_online();
-    const uint32_t nkeys = active_key_count(has_nvme, ft);
+    const BatteryTelemetry bat = battery_telemetry();
+    const uint32_t nkeys = active_key_count(has_nvme, ft, bat);
 
     switch (in.data8) {
         case kSmcCmdGetKeyFromIndex: {
-            const KeyDef *def = find_key_by_index(in.data32, has_nvme, ft);
+            const KeyDef *def = find_key_by_index(in.data32, has_nvme, ft, bat);
             if (!def) {
                 out.result = kSmcResultIndexPastEnd;
             } else {
@@ -306,7 +347,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             break;
         }
         case kSmcCmdGetKeyInfo: {
-            const KeyDef *def = find_key_by_code(in.key, has_nvme, ft);
+            const KeyDef *def = find_key_by_code(in.key, has_nvme, ft, bat);
             if (!def) {
                 out.result = kSmcResultKeyNotFound;
             } else {
@@ -319,18 +360,18 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             break;
         }
         case kSmcCmdReadKey: {
-            const KeyDef *def = find_key_by_code(in.key, has_nvme, ft);
+            const KeyDef *def = find_key_by_code(in.key, has_nvme, ft, bat);
             if (!def) {
                 out.result = kSmcResultKeyNotFound;
             } else {
                 out.key = def->key;
                 out.result = kSmcResultSuccess;
-                fill_key_value(*def, nkeys, ft, out);
+                fill_key_value(*def, nkeys, ft, bat, out);
             }
             break;
         }
         case kSmcCmdWriteKey: {
-            const KeyDef *def = find_key_by_code(in.key,has_nvme,ft);
+            const KeyDef *def = find_key_by_code(in.key, has_nvme, ft, bat);
             if (!def) { out.result = kSmcResultKeyNotFound; break; }
             const bool mode = def->kind == KeyKind::FanMode;
             if (!mode && def->kind != KeyKind::FanTargetRpm) {

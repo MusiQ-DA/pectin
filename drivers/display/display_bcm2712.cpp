@@ -28,6 +28,8 @@
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
 #include "dsi_rp1.hpp"
+#include "panel_cwu50.hpp"
+#include "backlight_ocp8178.hpp"
 #include "uconsole.hpp"
 
 namespace pectin::display {
@@ -350,6 +352,7 @@ void setup_hdmi_hpd_irq() noexcept {
         klog("[pectin:hotplug] HDMI HPD interrupt enabled (GIC INTID=%u)\n", kHdmiHpdIntId);
     }
 }
+platform::UncachedDmaRegion g_uconsole_fb{};
 ScanoutStorage g_kms_fb0{};
 ScanoutStorage g_kms_fb0_retired{};
 ScanoutStorage g_kms_fb1{};
@@ -1703,6 +1706,15 @@ IOSurfaceRoot *get_surface_root() noexcept {
 }
 
 bool set_display_blank(DisplayState &d, bool blank) noexcept {
+    if (uconsole::present()) {
+        if (d.fb_lock) {
+            kpi_IOLockLock(d.fb_lock);
+            d.blanked = blank;
+            kpi_IOLockUnlock(d.fb_lock);
+        }
+        uconsole_display::set_backlight(blank ? 0u : uconsole::kBacklightDefaultLevel);
+        return true;
+    }
     bool hvs_blanked = false;
     if (d.fb_lock) {
         kpi_IOLockLock(d.fb_lock);
@@ -2124,12 +2136,26 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             ret = kIOReturnSuccess;
             break;
         }
-        case 67u: {  /* SPLCGetBrightness -> 1.0 (16.16) */
+        case 67u: {  /* SPLCGetBrightness -> 1.0 (16.16) or uConsole level */
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
-                args->scalarOutput[0] = 0x10000ULL;
+                args->scalarOutput[0] = uconsole::present()
+                    ? (static_cast<uint64_t>(uconsole_display::backlight_level()) * 0x10000ULL) /
+                          uconsole::kBacklightMaxLevel
+                    : 0x10000ULL;
                 args->scalarOutputCount = 1u;
+                ret = kIOReturnSuccess;
+            }
+            break;
+        }
+        case 66u: {  /* SPLCSetBrightness */
+            if (uconsole::present() && args->scalarInput && args->scalarInputCount >= 1u) {
+                const uint32_t fixed = static_cast<uint32_t>(
+                    args->scalarInput[0] > 0xffffffffULL ? 0xffffffffu : args->scalarInput[0]);
+                uconsole_display::set_backlight(backlight::levelFromFixed(fixed));
+                ret = kIOReturnSuccess;
+            } else {
                 ret = kIOReturnSuccess;
             }
             break;
@@ -2264,7 +2290,6 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
         case 43u:  /* SetRenderingAngle */
         case 44u:  /* SetOverscanSafeRegion */
         case 50u:  /* SetBrightnessCorrection */
-        case 66u:  /* SPLCSetBrightness */
         case 73u:  /* SetTagMask */
         case 87u:  /* AnnounceNextSwapPTS */
         case 88u:  /* MapDisplayType (macOS 27 WindowServer hook) */
@@ -2675,11 +2700,118 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     return true;
 }
 
-[[gnu::cold, clang::minsize]] bool register_display() noexcept {
-    if (uconsole::present()) {
-        (void)uconsole_display::bringup();
+[[gnu::cold, clang::minsize]] bool register_uconsole_display() noexcept {
+    if (g_boot_fb) return true;
+    const uint32_t stride = (panel_cwu50::kWidth * 4u + 63u) & ~63u;
+    const uint32_t frame_bytes = stride * panel_cwu50::kHeight;
+    if (!g_uconsole_fb.valid() && !g_uconsole_fb.alloc(frame_bytes, 65536u)) {
+        klog("[pectin:uconsole] display framebuffer allocation failed (%u bytes)\n", frame_bytes);
         return false;
     }
+    auto &d = g_primary;
+    mem_zero(&d, sizeof(d));
+    d.fb = {g_uconsole_fb.phys, panel_cwu50::kWidth, panel_cwu50::kHeight, stride, frame_bytes, 0u};
+    d.fb_md = reinterpret_cast<IOMemoryDescriptor *>(g_uconsole_fb.desc);
+    kpi_OSObject_retain(reinterpret_cast<const OSObject *>(d.fb_md));
+    d.fb_map = kpi_IOMemoryDescriptor_map(d.fb_md, 0u);
+    d.fb_pixels = d.fb_map
+        ? reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(d.fb_map))
+        : reinterpret_cast<uint8_t *>(g_uconsole_fb.uncached_va);
+    if (!d.fb_pixels) return false;
+    d.fb_frame_bytes = frame_bytes;
+    d.fb_double_buffered = false;
+    d.fb_back_idx = 0u;
+    d.fb_is_firmware = true;
+    d.fb_dram = true;
+    d.port = 0u;
+    d.firmware_index = 0u;
+    d.fixed_timing = true;
+    d.has_edid = false;
+    d.digital_out_state = 1u;
+    d.kms_active = true;
+    d.fb_lock = kpi_IOLockAlloc();
+    d.present_lock = kpi_IOLockAlloc();
+    if (!d.fb_lock || !d.present_lock) return false;
+
+    const auto &timing = panel_cwu50::kTiming;
+    const uint32_t refresh = dsi::refreshMilliHz(timing);
+    mem_zero(&d.active_kms_timing, sizeof(d.active_kms_timing));
+    d.active_kms_timing.width = static_cast<uint16_t>(timing.width);
+    d.active_kms_timing.height = static_cast<uint16_t>(timing.height);
+    d.active_kms_timing.refresh_mhz = refresh;
+    d.active_kms_timing.h_blank = static_cast<uint16_t>(timing.htotal - timing.width);
+    d.active_kms_timing.h_fp = static_cast<uint16_t>(timing.hsync_start - timing.width);
+    d.active_kms_timing.h_sw = static_cast<uint16_t>(timing.hsync_end - timing.hsync_start);
+    d.active_kms_timing.v_blank = static_cast<uint16_t>(timing.vtotal - timing.height);
+    d.active_kms_timing.v_fp = static_cast<uint16_t>(timing.vsync_start - timing.height);
+    d.active_kms_timing.v_sw = static_cast<uint16_t>(timing.vsync_end - timing.vsync_start);
+    d.active_kms_timing.pclk_hz = timing.pclk_hz;
+    d.active_kms_timing.flags = mbox::kEdidFlagHasDtd | mbox::kEdidFlagPreferred;
+    d.active_refresh_mhz = refresh;
+    d.logical_w = timing.width;
+    d.logical_h = timing.height;
+    d.canvas_w = timing.width;
+    d.canvas_h = timing.height;
+    d.edid_len = 0u;
+    mem_zero(&d.edid_mode, sizeof(d.edid_mode));
+
+    // Clear the framebuffer before the DSI DMA starts scanning it.
+    for (uint32_t i = 0; i < frame_bytes / 4u; ++i) g_uconsole_fb.as<uint32_t>()[i] = 0xff101010u;
+    cpu_cache_clean_inv(g_uconsole_fb.as<uint8_t>(), frame_bytes);
+    platform::dsb_sy();
+    if (!uconsole_display::init(g_uconsole_fb.phys, stride)) {
+        klog("[pectin:uconsole] DSI panel init failed\n");
+        return false;
+    }
+
+    IOService *resources = kpi_IOService_getResourceService();
+    if (!resources) return false;
+    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    const bool meta_ok = g_prov_meta.init("PectinPi5Display", &kpi_gMetaClass_IOService, kProvInstanceSize, alloc_null);
+    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    if (!meta_ok) return false;
+    g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
+    g_prov_instance = kpi_IOMallocData(kProvInstanceSize);
+    if (!g_prov_vptr || !g_prov_instance) return false;
+    mem_zero(g_prov_instance, kProvInstanceSize);
+    set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
+    set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
+    set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
+    auto *prov = static_cast<IOService *>(g_prov_instance);
+    kpi_IOService_ctor(prov, g_prov_meta.as_meta());
+    install_vptr(prov, g_prov_vptr);
+    kpi_OSMetaClass_instanceConstructed(g_prov_meta.as_meta());
+    if (!kpi_IOService_init(prov, nullptr)) return false;
+    kpi_IORegistryEntry_setName(prov, "PectinPi5Display", nullptr);
+    kpi_IORegistryEntry_setPropStr(prov, "IOClass", "PectinPi5Display");
+    kpi_IORegistryEntry_setPropStr(prov, "device_type", "display");
+    kpi_IORegistryEntry_setPropU64(prov, "AAPL,boot-display", 1ULL, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "width", timing.width, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "height", timing.height, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "stride", stride, 32u);
+    if (!kpi_IOService_attach(prov, resources)) return false;
+    kpi_IOService_start(prov, resources);
+    kpi_IOService_registerService(prov, 0u);
+
+    build_display_mode_table(d);
+    register_mobile_framebuffer(prov);
+    IOService *fb = kpi_IOBootFramebuffer_alloc(&kpi_gMetaClass_IOBootFramebuffer);
+    if (fb && kpi_IOService_init(fb, nullptr) && kpi_IOService_attach(fb, prov)) {
+        int32_t score = 0;
+        if (kpi_IOBootFramebuffer_probe(fb, prov, &score) && vcall<bool>(fb, kpi::kSlotStart, prov)) {
+            kpi_IOService_registerService(fb, 0u);
+            g_boot_fb = fb;
+        } else {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(fb));
+        }
+    }
+    klog("[pectin:uconsole] display backend registered: %ux%u mfb=%u\n",
+         timing.width, timing.height, d.mfb_instance ? 1u : 0u);
+    return d.mfb_instance != nullptr || g_boot_fb != nullptr;
+}
+
+[[gnu::cold, clang::minsize]] bool register_display() noexcept {
+    if (uconsole::present()) return register_uconsole_display();
     if (g_boot_fb) return true;
 
     IOService *resources = kpi_IOService_getResourceService();

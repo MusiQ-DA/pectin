@@ -162,6 +162,13 @@ bool enableRails() noexcept {
     return true;
 }
 
+void batteryWorker(void *) noexcept {
+    for (;;) {
+        kpi_IOSleep(500u);
+        (void)refresh_battery();
+    }
+}
+
 void enablePek() noexcept {
     // Enable PEK short/long (IRQ3 bits 0/1) and falling/rising edges (IRQ5 bits 5/6).
     (void)updateReg(axp228::kRegIrq3En, 0x03u, 0x03u);
@@ -227,6 +234,7 @@ bool init() noexcept {
         klog("[pectin:uconsole] rails enabled (DCDC3 1.8V, ALDO1/2/3 3.3V, Wi-Fi/always-on)\n");
     }
     (void)refresh_battery();
+    (void)kpi_IOCreateThread(batteryWorker, nullptr);
     return true;
 }
 
