@@ -94,14 +94,16 @@ else
     diskutil unmountDisk "/dev/$DISK" >/dev/null 2>&1 || true
     sudo dd if="$rdev" of="$img" bs=4m
     sudo chown "$(id -u):$(id -g)" "$img"
-    mcopy -o -i "$img" "$RUNTIME/BOOT/kernel_2712.img" ::/
+    mcopy -o -i "$img" "$RUNTIME/BOOT/kernel_2712.img" ::/ < /dev/null
     for f in "$RUNTIME/BOOT"/bcm2712*.dtb "$RUNTIME/BOOT/armstub8-2712.bin"; do
-        mcopy -o -i "$img" "$f" ::/
+        mcopy -o -i "$img" "$f" ::/ < /dev/null
     done
     if [[ -d "$RUNTIME/BOOT/overlays" ]]; then
-        mmd -i "$img" ::/overlays 2>/dev/null || true
+        if ! mdir -i "$img" ::/overlays >/dev/null 2>&1 < /dev/null; then
+            mmd -i "$img" ::/overlays < /dev/null
+        fi
         for f in "$RUNTIME/BOOT/overlays"/*.dtbo; do
-            [[ -f "$f" ]] && mcopy -o -i "$img" "$f" ::/overlays/
+            [[ -f "$f" ]] && mcopy -o -i "$img" "$f" ::/overlays/ < /dev/null
         done
     fi
     sudo dd if="$img" of="$rdev" bs=4m conv=fsync
