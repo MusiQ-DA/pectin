@@ -1,6 +1,7 @@
 #include "platform.hpp"
 
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 
 using namespace pectin;
@@ -51,6 +52,36 @@ static void verify_windows() {
             assert(pos == io.used);
         }
     }
+}
+
+/* RP1's scanout priority, on a chip with and without the QoS timing fix. */
+static void verify_priority() {
+    struct Registers {
+        bool fixed;
+        uint32_t axi = 0xbf, misc = 0x18, vdm = 0x3, low = 0, high = 0, vendor = ~0u;
+        uint32_t *at(uint32_t offset) {
+            switch (offset) {
+            case 0x416c: return &axi;
+            case 0x40a0: return &misc;
+            case 0x0a20: return &vdm;
+            case 0x0a0c: return &vendor;
+            case 0x4168: return &low;
+            case 0x4164: return &high;
+            }
+            assert(false);
+            return nullptr;
+        }
+        uint32_t rd32(uint32_t offset) { return *at(offset); }
+        void wr32(uint32_t offset, uint32_t value) {
+            *at(offset) = offset == 0x416c && !fixed ? value & ~(1u << 12) : value;
+        }
+    };
+    Registers d0{true}, c1{false};
+    pcie::realtime_priority(d0);
+    pcie::realtime_priority(c1);
+    assert(d0.axi == 0x383f && c1.axi == 0x280f);
+    for (const auto &r : {d0, c1})
+        assert(r.misc == 0x38 && r.vdm == 0x70003 && !r.vendor && r.low == 0xbbaa9888 && r.high == r.low);
 }
 
 namespace pectin {
@@ -135,6 +166,7 @@ int main() {
         static_assert(pcie::link_speed_limit(nullptr, 0) == 2);
     }
     verify_windows();
+    verify_priority();
     verify_buffers();
     IOLock lock;
     { ScopedIoLock guard(&lock); ScopedIoLock empty(nullptr); assert(locks == 1); }

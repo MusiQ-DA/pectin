@@ -12,6 +12,7 @@
 #include "panel_cwu50.hpp"
 #include "uconsole.hpp"
 
+#include "pcie.hpp"
 #include "platform.hpp"
 #include "rp1.hpp"
 #include "vma2_kpi.hpp"
@@ -387,7 +388,17 @@ bool hostInit() noexcept {
     return true;
 }
 
+/* Without this the frame DMA underflows when macOS keeps the memory busy. */
+void prioritizeScanout() noexcept {
+    MmioRegion root;
+    if (!root.map(platform::kPcie2RcBase, 0x10000u)) return;
+    uconsole::debug_event("pcie: was", root.rd32(0x416cu), root.rd32(platform::kPcieMiscCtrl));
+    platform::pcie::realtime_priority(root);
+    uconsole::debug_event("pcie: now", root.rd32(0x416cu), root.rd32(0x4168u));
+}
+
 bool dmaStart(uint64_t phys, uint32_t stride) noexcept {
+    prioritizeScanout();
     const auto d = dsi::dmaConfig(panel_cwu50::kTiming, stride);
     g.dma.wr32(dsi::kDmaVisibleArea, d.visible_area);
     g.dma.wr32(dsi::kDmaSyncWidth, d.sync_width);
@@ -536,6 +547,8 @@ void trace_state() noexcept {
     if (!g.ready) return;
     uconsole::debug_event("  addr", g.dma.rd32(dsi::kDmaAddrHigh), g.dma.rd32(dsi::kDmaAddrLow));
     uconsole::debug_event("  dma", g.dma.rd32(dsi::kDmaStatus), g.dma.rd32(dsi::kDmaIrqFlags));
+    /* Start over, so that the next report covers only the frames in between. */
+    g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqUnderflow | dsi::kDmaIrqAfifoEmpty | (1u << 5));
     uconsole::debug_event("  panic", g.dma.rd32(dsi::kDmaPanics), g.dma.rd32(dsi::kDmaControl));
     uconsole::debug_event("  int", g.host.rd32(dsi::kDsiIntSt0), g.host.rd32(dsi::kDsiIntSt1));
     uconsole::debug_event("  mode", g.host.rd32(dsi::kDsiModeCfg), g.host.rd32(dsi::kDsiPhyStatus));

@@ -64,6 +64,30 @@ struct Window {
     }
 };
 
+/* Memory priority of the traffic from RP1, whose display DMA must not run dry.
+ * The values are those of Linux's pcie-brcmstb (brcm_pcie_post_setup_bcm2712)
+ * with the brcm,vdm-qos-map of pcie@1000120000. */
+template<class Registers>
+void realtime_priority(Registers &regs) noexcept {
+    constexpr uint32_t axi_control = 0x416c, misc_control = 0x40a0;
+    constexpr uint32_t map_high = 0x4164, map_low = 0x4168, vdm_vendor = 0x0a0c, vdm_control = 0x0a20;
+    constexpr uint32_t timing_fix = 1u << 12;
+    constexpr uint32_t fixes = 1u << 13 | timing_fix | 1u << 11, propagation = 1u << 7;
+    regs.wr32(axi_control, (regs.rd32(axi_control) & ~propagation) | fixes);
+    const uint32_t axi = regs.rd32(axi_control);
+    // Without the fix (BCM2712C1), limit the outstanding requests instead.
+    if (!(axi & timing_fix)) regs.wr32(axi_control, (axi & ~0x3fu) | 15u);
+
+    regs.wr32(misc_control, regs.rd32(misc_control) | 1u << 5);
+    constexpr uint8_t priority[8] = {8, 8, 8, 9, 10, 10, 11, 11};
+    uint32_t map = 0;
+    for (unsigned i = 0; i < 8; ++i) map |= uint32_t(priority[i]) << (4 * i);
+    regs.wr32(map_low, map);
+    regs.wr32(map_high, map);
+    regs.wr32(vdm_vendor, 0);
+    regs.wr32(vdm_control, regs.rd32(vdm_control) | 7u << 16);
+}
+
 template<class Registers>
 void inbound(Registers &regs) noexcept {
     constexpr uint32_t memory_and_bus_master = 6;
