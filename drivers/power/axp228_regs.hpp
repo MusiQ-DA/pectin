@@ -129,10 +129,9 @@ inline constexpr uint8_t kAldo3 = 1u << 7;
 
 inline constexpr uint8_t kOut1Uconsole =
     out1::kDc5Ldo | out1::kDcdc1 | out1::kDcdc3 | out1::kAldo1 | out1::kAldo2;
+/* Match Linux's boot state: only the always-on ext-3v3 rails are enabled. */
 inline constexpr uint8_t kOut2Uconsole =
-    out2::kEldo1 | out2::kEldo2 | out2::kEldo3 |
-    out2::kDldo1 | out2::kDldo2 | out2::kDldo3 | out2::kDldo4;
-inline constexpr uint8_t kOut3Uconsole = out3::kAldo3;
+    out2::kDldo2 | out2::kDldo3 | out2::kDldo4;
 
 /* Voltage selector codes: AXP22X DCDC3 = 600 mV + 20 mV * sel (6 bits),
  * ALDO = 700 mV + 100 mV * sel (5 bits). */

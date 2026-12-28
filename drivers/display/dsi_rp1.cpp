@@ -78,11 +78,12 @@ void configureOutputPin(uint32_t pin, bool initial_high) noexcept {
     setPinLevel(pin, initial_high);
     const uint32_t pad = g.pads.rd32(uconsole::kPadOff(pin));
     g.pads.wr32(uconsole::kPadOff(pin),
-                (pad & ~(uconsole::kPadOutDisable | uconsole::kPadPullUpEnable |
-                         uconsole::kPadPullDownEnable)) | uconsole::kPadDrive4mA);
+                (pad & ~uconsole::kPadOutDisable) | uconsole::kPadInputEnable |
+                    uconsole::kPadSchmittEnable | uconsole::kPadDrive4mA);
     const uint32_t ctrl = g.control.rd32(uconsole::kGpioCtrlOff(pin));
     g.control.wr32(uconsole::kGpioCtrlOff(pin),
-                   (ctrl & 0xfe0u) | uconsole::kCtrlFuncselGpio | uconsole::kCtrlIrqReset);
+                   (ctrl & ~(uconsole::kCtrlFuncselMask | uconsole::kCtrlIrqReset)) |
+                       uconsole::kCtrlFuncselGpio);
     g.rio.wr32(uconsole::kRioSetAlias + uconsole::kRioOe, bit);
     platform::dsb_sy();
 }
@@ -179,6 +180,8 @@ void enableDpiClock() noexcept {
     logHex("clk: dpi", g.clocks.rd32(dsi::kClkMipi1DpiCtrl));
     logHex("clk: dpidiv", g.clocks.rd32(dsi::kClkMipi1DpiDivInt));
     logHex("clk: dpifrac", g.clocks.rd32(dsi::kClkMipi1DpiDivFrac));
+    logHex("clk: cfgsel", g.clocks.rd32(dsi::kClkMipi1CfgSel));
+    logHex("clk: dpisel", g.clocks.rd32(dsi::kClkMipi1DpiSel));
 }
 
 void configureClocks() noexcept {
@@ -503,8 +506,8 @@ bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
 void wait_frame() noexcept {
     if (!g.ready) return;
     for (uint32_t i = 0u; i < 25u; ++i) {
-        if (g.dma.rd32(dsi::kDmaIrqFlags) & dsi::kDmaIrqFrameStart) {
-            g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqFrameStart);
+        if (g.dma.rd32(dsi::kDmaIrqFlags) & dsi::kDmaIrqDmaReady) {
+            g.dma.wr32(dsi::kDmaIrqFlags, dsi::kDmaIrqDmaReady);
             return;
         }
         kpi_IOSleep(1u);

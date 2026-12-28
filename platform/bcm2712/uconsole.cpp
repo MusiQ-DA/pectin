@@ -182,7 +182,7 @@ bool enableRails() noexcept {
     // Enable panel/audio, Wi-Fi and always-on carrier rails, preserving other bits.
     if (!updateReg(axp228::kRegPwrOutCtrl1, axp228::kOut1Uconsole, axp228::kOut1Uconsole)) return false;
     if (!updateReg(axp228::kRegPwrOutCtrl2, axp228::kOut2Uconsole, axp228::kOut2Uconsole)) return false;
-    if (!updateReg(axp228::kRegPwrOutCtrl3, axp228::kOut3Uconsole, axp228::kOut3Uconsole)) return false;
+    if (!updateReg(axp228::kRegPwrOutCtrl3, axp228::out3::kAldo3, 0u)) return false;
     return true;
 }
 
