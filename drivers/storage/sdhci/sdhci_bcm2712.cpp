@@ -35,6 +35,8 @@ namespace {
 inline constexpr uint64_t kSdhciPhys       = 0x1000fff000ULL;
 inline constexpr uint64_t kGioAonPhys      = aon_gpio::kPhys;
 inline constexpr uint64_t kBlockSize = card::sector;
+// The uConsole's bring-up log starts this many blocks before the end of the card.
+inline constexpr uint64_t kLogDistance = 64;
 inline constexpr size_t   kDmaBufBytes = card::dmaBytes;
 inline constexpr uint32_t kMaxAdmaDescs    = 128u;
 
@@ -188,6 +190,7 @@ struct Controller {
     bool cd_pulled_up;
     bool cd_enabled;
     bool is_root_card;
+    bool log_area_free;
     bool publish_deferred;
     bool root_resolved;
     bool monitor_started;
@@ -1926,6 +1929,9 @@ bool register_service() noexcept {
         [](uint64_t lba, unsigned count, bool read, uint8_t *data) {
             return transfer(lba, count, read, data);
         }, bootdev::entry_is_recorded_root);
+    // inspect() leaves the start of the card in the bounce buffer.
+    g_ctl.log_area_free = g_ctl.block_count > kLogDistance && result != card::Repair::Failed &&
+        storage::gpt::free_from(g_ctl.bounce, card::prefixBlocks, g_ctl.block_count - kLogDistance);
     if (requested) klog("[pectin:sd] partition header repair %s\n",
                         result == card::Repair::Written ? "written" :
                         result == card::Repair::Failed ? "write failed" : "refused");
@@ -2127,15 +2133,17 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *data
     return raw_io(ref, lba, n, nullptr, data);
 }
 
+// Only on a uConsole, on the card that macOS started from, and where no partition reaches.
 bool debug_write(const void *data, uint32_t bytes) noexcept {
+    if (!uconsole::present()) return false;
     if (!data || !bytes || (bytes % kBlockSize) || bytes > 4096u || !g_ctl.lock) return false;
     const uint32_t n = bytes / kBlockSize;
     platform::ScopedIoLock guard(g_ctl.lock);
     if (!g_ctl.hw_ready || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
-        g_ctl.block_count < 64u || n > g_ctl.capacity.blocks()) return false;
+        !g_ctl.is_root_card || !g_ctl.log_area_free || n > g_ctl.capacity.blocks()) return false;
     if (g_ctl.cd_enabled && card_physically_absent_fast()) return false;
     mem_copy(g_ctl.bounce, data, bytes);
-    return transfer(g_ctl.block_count - 64u, n, false, g_ctl.bounce);
+    return transfer(g_ctl.block_count - kLogDistance, n, false, g_ctl.bounce);
 }
 
 bool raw_sync_cache(const RawDiskRef &ref) noexcept {

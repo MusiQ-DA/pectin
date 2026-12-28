@@ -107,7 +107,28 @@ static void repair(Fault fault, bool request) {
     assert(card::checksum(primary, 92) == crc);
 }
 
+static void free_area() {
+    uint8_t disk[34 * 512]{};
+    auto *entry = disk + 1024 + 5 * 128;
+    assert(!gpt::free_from(disk, 34, 1000)); // no table, such as an MBR card
+    header(disk + 512, 1, 127, 2);
+    assert(gpt::free_from(disk, 34, 1000));
+    put(entry, uint64_t{1}); // any type, not only APFS
+    put(entry + 32, uint64_t{40});
+    put(entry + 40, uint64_t{999});
+    assert(gpt::free_from(disk, 34, 1000));
+    put(entry + 40, uint64_t{1000});
+    assert(!gpt::free_from(disk, 34, 1000));
+    put(entry + 32, uint64_t{2000});
+    put(entry + 40, uint64_t{40});
+    assert(!gpt::free_from(disk, 34, 1000));
+    memset(entry, 0, 128);
+    assert(!gpt::free_from(disk, 33, 1000)); // part of the table is missing
+    assert(!gpt::free_from(disk, 2, 1000));
+}
+
 int main() {
+    free_area();
     auto *sample = reinterpret_cast<const uint8_t *>("123456789");
     assert(card::checksum(sample, 9) == 0xcbf43926);
     snapshot();
