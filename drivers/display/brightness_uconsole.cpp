@@ -25,7 +25,7 @@ struct State {
     IOService *service;
     Level level;
     bool started;
-    bool write_logged;
+    bool request_logged;
 };
 State g;
 
@@ -84,28 +84,6 @@ OSObject *no_factory(const OSMetaClass *) noexcept { return nullptr; }
 void noop(void *) noexcept {}
 const OSMetaClass *get_meta_class(const void *) noexcept { return g.meta.as_meta(); }
 
-IOReturn set_properties(void *, OSObject *properties) noexcept {
-    if (!properties || !kpi_OSMetaClassBase_metaCast(properties, "OSDictionary")) return kIOReturnBadArgument;
-    const OSObject *number =
-        kpi_OSDictionary_getObject(reinterpret_cast<const OSDictionary *>(properties), "brightness-nits");
-    if (!number) return kIOReturnUnsupported;
-    if (!kpi_OSMetaClassBase_metaCast(number, "OSNumber")) return kIOReturnBadArgument;
-    const uint32_t units = units_from_fixed(kpi_OSNumber_unsigned64BitValue(number));
-    const uint32_t level = level_for_units(units);
-    bool first = false;
-    {
-        platform::ScopedIoLock held(g.lock);
-        const bool changed = level != g.level.user;
-        g.level.user = static_cast<uint8_t>(level);
-        apply();
-        if (changed) publish_level();
-        first = !g.write_logged;
-        g.write_logged = true;
-    }
-    if (first) klog("[pectin:uconsole] first brightness request %u -> level %u\n", units, level);
-    return kIOReturnSuccess;
-}
-
 bool publish() noexcept {
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources || kpi_OSKextLoadKextWithIdentifier(kFamily) != 0) return false;
@@ -121,7 +99,6 @@ bool publish() noexcept {
     set_vslot(methods, kpi::kSlotDtorD0, noop);
     set_vslot(methods, kpi::kSlotFree, noop);
     set_vslot(methods, kpi::kSlotGetMetaClass, get_meta_class);
-    set_vslot(methods, kpi::kSlotSetProperties, set_properties);
 
     mem_zero(object, kInstanceSize);
     auto *service = static_cast<IOService *>(object);
@@ -134,8 +111,6 @@ bool publish() noexcept {
     kpi_IORegistryEntry_setPropStr(service, "IOClass", kClassName);
     /* BrightnessControl matches this property. */
     kpi_IORegistryEntry_setPropBool(service, "backlight-control", true);
-    /* Without it, BrightnessControl leaves the level to a display coprocessor and never writes `brightness-nits`. */
-    put_data("force-brightness-control", &kForceControl, sizeof(kForceControl));
     /* If absent, macOS assumes 2 and ramps the brightness for HDR content. */
     put_data("EDRPotentialHeadroom", &kEdrHeadroom, sizeof(kEdrHeadroom));
     {
@@ -159,6 +134,23 @@ void start() noexcept {
     } else {
         klog("[pectin:uconsole] brightness control not published\n");
     }
+}
+
+void show(const void *swap, uint32_t size) noexcept {
+    uint32_t units = 0u;
+    if (!g.service || !read_swap(swap, size, units)) return;
+    const uint32_t level = level_for_units(units);
+    bool first = false;
+    {
+        platform::ScopedIoLock held(g.lock);
+        const bool changed = level != g.level.user;
+        g.level.user = static_cast<uint8_t>(level);
+        apply();
+        if (changed) publish_level();
+        first = !g.request_logged;
+        g.request_logged = true;
+    }
+    if (first) klog("[pectin:uconsole] first brightness request %u -> level %u\n", units, level);
 }
 
 void set_blanked(bool blanked) noexcept {

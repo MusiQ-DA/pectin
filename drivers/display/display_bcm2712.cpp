@@ -32,6 +32,7 @@
 #include "dsi_rp1.hpp"
 #include "panel_cwu50.hpp"
 #include "brightness_uconsole.hpp"
+#include "panel_size.hpp"
 #include "uconsole.hpp"
 #include "writeback.hpp"
 #include "boot_logo.hpp"
@@ -958,10 +959,17 @@ void mfb_get_display_size(const void *self, uint32_t *w, uint32_t *h) noexcept {
     if (h) *h = mfb_display(self).logical_h ? mfb_display(self).logical_h : mfb_display(self).fb.height;
 }
 
+/* Zero if the display does not say. */
+panel_size::Size display_area(const DisplayState &d) noexcept {
+    if (!d.secondary && uconsole::present()) return panel_size::kUconsole;
+    if (d.has_edid) return {d.edid_mode.width_cm * 10u, d.edid_mode.height_cm * 10u};
+    return {};
+}
+
 uint32_t compute_dpi_u32(DisplayState &d) noexcept {
     const uint32_t w = d.logical_w ? d.logical_w : d.fb.width;
-    if (d.has_edid && d.edid_mode.width_cm > 0u) {
-        const uint32_t dpi = (w * 254u) / (d.edid_mode.width_cm * 100u);
+    if (const uint32_t mm = display_area(d).width_mm) {
+        const uint32_t dpi = (w * 254u) / (mm * 10u);
         if (dpi >= 48u && dpi <= 320u) return dpi;
     }
     return 96u;
@@ -1626,8 +1634,9 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
     const bool panel = d.has_edid && d.edid_mode.native_w >= 640u && d.edid_mode.native_h >= 480u;
     const uint32_t nat_w = panel ? d.edid_mode.native_w : (d.has_edid && d.edid_mode.width >= 640u) ? d.edid_mode.width : d.fb.width;
     const uint32_t nat_h = panel ? d.edid_mode.native_h : (d.has_edid && d.edid_mode.height >= 480u) ? d.edid_mode.height : d.fb.height;
-    const uint32_t w_cm  = (d.has_edid && d.edid_mode.width_cm > 0u) ? d.edid_mode.width_cm : 53u;
-    const uint32_t h_cm  = (d.has_edid && d.edid_mode.height_cm > 0u) ? d.edid_mode.height_cm : 30u;
+    const auto area = display_area(d);
+    const uint32_t w_cm  = area.width_mm ? (area.width_mm + 5u) / 10u : 53u;
+    const uint32_t h_cm  = area.height_mm ? (area.height_mm + 5u) / 10u : 30u;
 
     /* 1. DisplayAttributes dictionary (matching AppleParavirtDisplay::createDisplayAttributes) */
     if (OSDictionary *disp_attr = kpi_OSDictionary_withCapacity(12u)) {
@@ -2212,6 +2221,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
     ticket = in_size == 0x6e0u ? in[0x98u / 4u] : st->swaps.issued;
     if (!st->swaps.claim(ticket)) return kIOReturnNotReady;
     stop_text_console();
+    if (!d.secondary) brightness::show(in, in_size);
     if (st->display->secondary && !routed) return kIOReturnNotReady;
     if (routed && __atomic_load_n(&g_dual_task, __ATOMIC_ACQUIRE) != st->owner) {
         return kIOReturnUnsupported;
@@ -2671,13 +2681,16 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             }
             break;
         }
-        case 29u: {  /* GetDisplayArea / GetCanvasSize */
+        case 29u: {  /* GetDisplayArea: two floats, in inches */
             if (!args->structureOutput || args->structureOutputSize < 8u) {
                 ret = kIOReturnBadArgument;
             } else {
                 auto *out = static_cast<uint32_t *>(args->structureOutput);
-                out[0] = d.logical_w ? d.logical_w : d.fb.width;
-                out[1] = d.logical_h ? d.logical_h : d.fb.height;
+                const auto area = display_area(d);
+                // SkyLight takes a built-in panel's size as that of an upright one and swaps the sides.
+                const bool built_in = !d.secondary && uconsole::present();
+                out[0] = built_in ? area.height_inches() : area.width_inches();
+                out[1] = built_in ? area.width_inches() : area.height_inches();
                 args->structureOutputSize = 8u;
                 ret = kIOReturnSuccess;
             }

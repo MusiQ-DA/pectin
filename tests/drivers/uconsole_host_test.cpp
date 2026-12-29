@@ -17,6 +17,7 @@
 #include "backlight_ocp8178.hpp"
 #include "battery_uconsole.hpp"
 #include "brightness_uconsole.hpp"
+#include "panel_size.hpp"
 #include "dsi_rp1_regs.hpp"
 #include "panel_cwu50.hpp"
 
@@ -452,14 +453,30 @@ void test_battery_report() {
 }
 
 void test_brightness_fixed_point() {
-    assert(brightness::units_from_fixed(16u << 16) == brightness::kMinUnits);
-    assert(brightness::units_from_fixed(500u << 16) == brightness::kMaxUnits);
-    assert(brightness::units_from_fixed((100u << 16) | 0x8000u) == 100500u);
-    assert(brightness::units_from_fixed(0u) == 0u);
-    assert(brightness::units_from_fixed(0x7fffffffu) == brightness::kMaxUnits);
-    // Negative, both as 32-bit and sign-extended to 64 bits.
-    assert(brightness::units_from_fixed(0xffff0000u) == 0u);
-    assert(brightness::units_from_fixed(~uint64_t{0xffff}) == 0u);
+    const auto inches = [](uint32_t bits) { float v; memcpy(&v, &bits, 4); return v; };
+    const float w = inches(panel_size::kUconsole.width_inches()), h = inches(panel_size::kUconsole.height_inches());
+    assert(w > 4.3700f && w < 4.3702f && h > 2.4409f && h < 2.4410f);
+    // The diagonal is 5 inches, and the density is far from what makes MonitorPanel loop.
+    assert(w * w + h * h > 24.9f && w * w + h * h < 25.2f && 720.0f / h > 290.0f && 720.0f / h < 300.0f);
+    assert(inches(panel_size::float_bits(1u, 1u)) == 1.0f && inches(panel_size::float_bits(3u, 4u)) == 0.75f);
+    assert(inches(panel_size::float_bits(254u, 254u)) == 1.0f && inches(panel_size::float_bits(655350u, 10u)) == 65535.0f);
+    assert(panel_size::float_bits(0u, 254u) == 0u && panel_size::float_bits(1u, 0u) == 0u);
+    const auto from = [](double nits) { uint64_t bits; memcpy(&bits, &nits, 8); return brightness::units_from_double(bits); };
+    assert(from(16.0) == brightness::kMinUnits && from(500.0) == brightness::kMaxUnits);
+    assert(from(100.5) == 100500u && from(51.93925) == 51939u && from(0.5) == 500u);
+    assert(from(511.9) == brightness::kMaxUnits && from(512.0) == brightness::kMaxUnits && from(1e300) == brightness::kMaxUnits);
+    assert(from(0.0) == 0u && from(-0.0) == 0u && from(-51.0) == 0u && from(1e-300) == 0u);
+    assert(from(__builtin_inf()) == brightness::kMaxUnits && from(-__builtin_inf()) == 0u && from(__builtin_nan("")) == 0u);
+    uint8_t swap[brightness::kSwapSize] = {};
+    uint32_t units = 7u;
+    const double nits = 51.93925;
+    memcpy(swap + brightness::kSwapBrightness, &nits, 8);
+    assert(!brightness::read_swap(swap, sizeof swap, units) && units == 7u);
+    swap[brightness::kSwapHasBrightness] = 1u;
+    assert(!brightness::read_swap(swap, sizeof swap - 1u, units) && !brightness::read_swap(nullptr, sizeof swap, units));
+    assert(brightness::read_swap(swap, sizeof swap, units) && units == 51939u);
+    memset(swap + brightness::kSwapBrightness, 0, 8);
+    assert(!brightness::read_swap(swap, sizeof swap, units) && units == 51939u);
 }
 
 void test_brightness_levels() {

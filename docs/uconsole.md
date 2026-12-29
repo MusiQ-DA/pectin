@@ -734,19 +734,30 @@ This is the path on 26B131, found by disassembly:
    BrightnessControl.framework to the framebuffer. A control that describes
    itself as built in binds to the framebuffer with `external` false.
 5. BrightnessControl's backlight back end matches services with the property
-   `backlight-control`. It reads the range and the level from
-   `IODisplayParameters` and sets `brightness-nits`, a 16.16 fixed-point number.
-   It does so only if the service has `force-brightness-control`. Otherwise it
-   expects a display coprocessor to apply the level that comes with the swap.
+   `backlight-control` and reads the range and the level from
+   `IODisplayParameters`. The level to show comes with the frames, as on Macs
+   with a display coprocessor: `IOMobileFramebufferSwapSetBrightness` puts a
+   64-bit float in the swap request, and `brightness::show` reads it.
 6. `EDRPotentialHeadroom` is published as 1. If it is absent, macOS assumes 2,
-   treats the panel as capable of HDR and ramps its brightness. Both properties
-   are data, because BrightnessControl ignores other types.
+   treats the panel as capable of HDR and ramps its brightness. The property
+   is data, because BrightnessControl ignores other types.
+
+**Size.** For a built-in panel, macOS takes the size only from
+`IOMobileFramebufferGetDisplayArea`, as two floats in inches. Pectin used to
+answer with the resolution as integers, which reads as almost zero. The density
+then became 2147483647 DPI, and a loop in MonitorPanel never ended: ControlCenter
+used a whole core and several gigabytes a minute. The panel is now 111 x 62 mm,
+computed from its 5-inch diagonal. The shorter side comes first, because SkyLight
+swaps the two for a built-in panel.
 
 **Alternatives.**
 
 - A USB Monitor Control `IOHIDDevice` bound through `DisplayContainerID`. It
   keeps the panel external, so the brightness keys do nothing without Control.
   It was replaced.
+- `force-brightness-control`, with which BrightnessControl sets
+  `brightness-nits` on the service. The sandbox of WindowServer allows that only
+  for the class `AppleARMBacklight`, so no level reached the driver.
 - Making macOS see the keyboard as external. The panel really is built in, and
   how ControlCenter classifies the keyboard is not fully known.
 - The `SPLCSetBrightness` and `SPLCGetBrightness` selectors (66 and 67) are not
@@ -765,13 +776,11 @@ picks the nearest of levels 1 to 9. The
 slider never reaches level 0, so it cannot switch the backlight off. After
 blanking, the level that the user chose comes back.
 
-**Open.** The first build with the panel as built in started, but without the
-two properties of steps 5 and 6. WindowServer bound the control and computed
-levels, but none reached the driver. ControlCenter also kept one core busy after
-login, for a reason not yet known. Whether the properties fix either is not
-tested, nor how nine steps look during a fade. `ioreg -r -c PectinBacklight`
-shows the service, and the kernel log has `first brightness request` after the
-first write.
+**Tested.** On a uConsole, five requested levels from 0.2 to 1.0 each reached the
+panel, and the brightness keys work without Control. After login ControlCenter
+stays near 110 MB and idles. `ioreg -r -c PectinBacklight` shows the service and
+the level in use, and the kernel log has `first brightness request` after the
+first one.
 
 ## Keyboard, trackball and special buttons
 
