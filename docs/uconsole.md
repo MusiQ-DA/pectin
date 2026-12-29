@@ -706,12 +706,16 @@ not turn the scan direction. **Set Rotation back to Standard** if it was set to
 - The existing mode table publication (`DisplayAttributes`, `TimingElements`,
   `ColorElements`, `IODisplayEDID`) is reused. The panel is published with
   `external=false` and `primary=0`, so macOS treats it as the built-in display.
+  For such a display QuartzCore draws in 64-bit `w40a` unless
+  `CAEnableDeepFramebuffer` is false. The display driver refuses that format, so
+  the panel would stay on the startup logo. The installer and both update
+  scripts set the preference, see [runtime.md](runtime.md).
 - `RequestPowerChange` (selector 12) / blanking must turn the panel off/on via
   DCS `0x28`/`0x10` plus backlight off/on. Today it only switches the backlight.
 
 ### Brightness
 
-Status: implemented and host-tested, not yet tested on a uConsole. The earlier
+Status: implemented and host-tested, not yet working on a uConsole. The earlier
 HID version was: the slider worked, but the brightness keys only with Control.
 
 `drivers/display/brightness_uconsole.cpp` publishes `PectinBacklight`, an
@@ -732,6 +736,11 @@ This is the path on 26B131, found by disassembly:
 5. BrightnessControl's backlight back end matches services with the property
    `backlight-control`. It reads the range and the level from
    `IODisplayParameters` and sets `brightness-nits`, a 16.16 fixed-point number.
+   It does so only if the service has `force-brightness-control`. Otherwise it
+   expects a display coprocessor to apply the level that comes with the swap.
+6. `EDRPotentialHeadroom` is published as 1. If it is absent, macOS assumes 2,
+   treats the panel as capable of HDR and ramps its brightness. Both properties
+   are data, because BrightnessControl ignores other types.
 
 **Alternatives.**
 
@@ -756,9 +765,13 @@ picks the nearest of levels 1 to 9. The
 slider never reaches level 0, so it cannot switch the backlight off. After
 blanking, the level that the user chose comes back.
 
-**Open.** Whether WindowServer binds the control on the uConsole, and how nine
-steps look during a fade. `ioreg -r -c PectinBacklight` should show the service,
-and the startup log shows `bright set` on the first write.
+**Open.** The first build with the panel as built in started, but without the
+two properties of steps 5 and 6. WindowServer bound the control and computed
+levels, but none reached the driver. ControlCenter also kept one core busy after
+login, for a reason not yet known. Whether the properties fix either is not
+tested, nor how nine steps look during a fade. `ioreg -r -c PectinBacklight`
+shows the service, and the kernel log has `first brightness request` after the
+first write.
 
 ## Keyboard, trackball and special buttons
 

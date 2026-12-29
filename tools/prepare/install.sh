@@ -175,9 +175,12 @@ notice "Configuring WindowServer"
 compositor=$data/Library/Preferences/com.apple.WindowServer.plist
 [ -f "$compositor" ] || plutil -create binary1 "$compositor"
 plutil -replace CAEnableIOSurfaceCompression -bool false "$compositor"
+# It would draw a built-in panel in 64-bit w40a, which the display driver cannot show.
+plutil -replace CAEnableDeepFramebuffer -bool false "$compositor"
 chown 0:0 "$compositor"
 chmod 644 "$compositor"
 [ "$(plutil -extract CAEnableIOSurfaceCompression raw "$compositor")" = false ]
+[ "$(plutil -extract CAEnableDeepFramebuffer raw "$compositor")" = false ]
 
 # launchd keys are literal service labels. True means the job is disabled.
 overrides=$data/private/var/db/com.apple.xpc.launchd/disabled.plist

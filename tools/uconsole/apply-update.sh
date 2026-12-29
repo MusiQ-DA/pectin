@@ -52,6 +52,10 @@ put() {
     ln -sfn "$driver" "$bundle/Contents/MacOS/PectinMetal"
     chown -R 0:0 "$bundle" "${driver%/Contents/*}"
     chmod -R u+rwX,go+rX,go-w "$bundle" "${driver%/Contents/*}"
+    # Without this the built-in panel stays on the startup logo. See "Framebuffer format" in docs/runtime.md.
+    # Earlier versions ignore it, so a rollback keeps it.
+    defaults write /Library/Preferences/com.apple.WindowServer CAEnableDeepFramebuffer -bool false
+    chmod 644 /Library/Preferences/com.apple.WindowServer.plist
     echo "==> BOOT"
     # The kernel comes last: with an old one, the uConsole still starts.
     while IFS= read -r file; do

@@ -81,6 +81,12 @@ sudo /bin/bash -euc '
     ln -sfn "/$driver" "$installed/Contents/MacOS/PectinMetal"
     chown -R 0:0 "$installed" "$data/${driver%/Contents/*}"
     chmod -R u+rwX,go+rX,go-w "$installed" "$data/${driver%/Contents/*}"
+    # Without this the built-in panel stays on the startup logo. See "Framebuffer format" in docs/runtime.md.
+    compositor=$data/Library/Preferences/com.apple.WindowServer.plist
+    [ -f "$compositor" ] || plutil -create binary1 "$compositor"
+    plutil -replace CAEnableDeepFramebuffer -bool false "$compositor"
+    chown 0:0 "$compositor"
+    chmod 644 "$compositor"
 ' - "$DATA" "$BUNDLE" "$DRIVER"
 sync
 

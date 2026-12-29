@@ -61,6 +61,14 @@ void put_range(OSDictionary *d, const char *key, uint32_t min, uint32_t max, uin
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(range));
 }
 
+/* BrightnessControl reads its options only from data properties. */
+void put_data(const char *key, const void *bytes, uint32_t size) noexcept {
+    OSData *data = kpi_OSData_withBytes(bytes, size);
+    if (!data) return;
+    kpi_IORegistryEntry_setPropObj(g.service, key, reinterpret_cast<OSObject *>(data));
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
+}
+
 /* Call with the lock held. Reports the level the panel has, not the one asked for. */
 void publish_level() noexcept {
     OSDictionary *d = kpi_OSDictionary_withCapacity(2u);
@@ -126,6 +134,10 @@ bool publish() noexcept {
     kpi_IORegistryEntry_setPropStr(service, "IOClass", kClassName);
     /* BrightnessControl matches this property. */
     kpi_IORegistryEntry_setPropBool(service, "backlight-control", true);
+    /* Without it, BrightnessControl leaves the level to a display coprocessor and never writes `brightness-nits`. */
+    put_data("force-brightness-control", &kForceControl, sizeof(kForceControl));
+    /* If absent, macOS assumes 2 and ramps the brightness for HDR content. */
+    put_data("EDRPotentialHeadroom", &kEdrHeadroom, sizeof(kEdrHeadroom));
     {
         platform::ScopedIoLock held(g.lock);
         adopt_level();

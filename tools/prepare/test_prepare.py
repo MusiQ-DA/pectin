@@ -496,7 +496,8 @@ class Tests(unittest.TestCase):
                 if ssh:
                     self.assertIs(prefs["GuestEnabled"], False)
                 compositor = login.with_name("com.apple.WindowServer.plist")
-                self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False})
+                self.assertEqual(plistlib.loads(compositor.read_bytes()), {"CAEnableIOSurfaceCompression": False,
+                                                                         "CAEnableDeepFramebuffer": False})
                 self.assertEqual(compositor.stat().st_mode & 0o777, 0o644)
                 expected = {"com.apple.fairplayd": True}
                 if ssh:

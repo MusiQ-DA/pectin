@@ -23,6 +23,10 @@ inline constexpr uint32_t kUnitsPerNit = 1000u;
 inline constexpr uint32_t kMaxUnits = kMaxNits * kUnitsPerNit;
 inline constexpr uint32_t kMinUnits = kMinNits * kUnitsPerNit;
 
+inline constexpr uint8_t kForceControl = 1u;
+/* 16.16 fixed point. The panel shows nothing brighter than SDR white. */
+inline constexpr uint32_t kEdrHeadroom = 1u << 16;
+
 /* `brightness-nits` is a signed 16.16 fixed-point number of nits. */
 inline constexpr uint32_t units_from_fixed(uint64_t number) noexcept {
     const auto fixed = static_cast<int32_t>(static_cast<uint32_t>(number));
