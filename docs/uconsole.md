@@ -804,6 +804,25 @@ device, HID) is Apple's. `drivers/usb/dwc2.hpp` is the register engine.
 A driver for only the keyboard and trackball would have been smaller, but would
 have left out macOS's own HID handling and every other device on that hub.
 
+The keyboard and trackball use Apple's HID drivers inside the kernel
+(`IOUSBHostHIDDevice` and `IOHIDEventDriver`). For USB keyboards macOS normally
+prefers AppleUserHIDDrivers, a separate process that ends with the last HID
+device. Plugging a USB audio device into the USB-A port was seen to restart the
+keyboard's microcontroller. The keyboard was back on the bus after 2.4 seconds,
+but the process took about 24 seconds to come back from the microSD card.
+`drivers/usb/keyboard_uconsole.cpp` therefore adds driver catalogue entries for
+this keyboard that outrank the process.
+
+- **What remains.** Input still stops while the microcontroller restarts. The
+  likely cause is a dip of the 5 V supply, which was not measured.
+- **Alternatives.** Keeping the process alive would need a made-up HID device.
+  Hiding the disconnect from macOS would leave it with a device that has lost its
+  state. A boot-time change of Apple's own entries would affect every keyboard.
+- **Tradeoffs.** The entries match `feed:0000`, the default IDs of QMK, so another
+  QMK keyboard with these IDs also gets the kernel drivers on a uConsole. The
+  function that adds entries is not exported by the kernel, so its address has to
+  be found again for each macOS build (`kernel/interfaces/26B131.json`).
+
 Limits and tradeoffs:
 
 - Interrupt endpoints are polled at most every 4 ms although the keyboard asks

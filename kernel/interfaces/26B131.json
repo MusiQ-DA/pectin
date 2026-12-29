@@ -3,6 +3,7 @@
   "private": {
     "kpi_IODMACommand_setSpecification": ["__TEXT_EXEC", "0xfffffe000a73a688"],
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
+    "kpi_IOCatalogue_addDrivers": ["__TEXT_EXEC", "0xfffffe000a722d58"],
     "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
   },
   "sysctls": {

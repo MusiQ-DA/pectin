@@ -103,6 +103,7 @@ SOURCES = [
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
     "dwc2_host.cpp",
+    "keyboard_uconsole.cpp",
     "usb_device.cpp",
     "power_supply.cpp",
     "bluetooth_cyw43455.cpp",

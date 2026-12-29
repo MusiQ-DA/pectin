@@ -463,6 +463,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask",
      "__ZN24IOBufferMemoryDescriptor22inTaskWithPhysicalMaskEP4taskjyy"),
     ("kpi_OSArray_getObject", "__ZNK7OSArray9getObjectEj"),
+    # Driver choice for the uConsole's keyboard
+    ("kpi_gIOCatalogue", "_gIOCatalogue"),
+    ("kpi_IOCatalogue_findDrivers", "__ZN11IOCatalogue11findDriversEP12OSDictionaryPi"),
+    ("kpi_OSOrderedSet_getObject", "__ZNK12OSOrderedSet9getObjectEj"),
+    ("kpi_OSDictionary_withDictionary", "__ZN12OSDictionary14withDictionaryEPKS_j"),
+    ("kpi_OSDictionary_removeObject", "__ZN12OSDictionary12removeObjectEPKc"),
 ]
 
 

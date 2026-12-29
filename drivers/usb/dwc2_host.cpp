@@ -29,6 +29,7 @@
 
 #include "dwc2.hpp"
 #include "io_sync.hpp"
+#include "keyboard_uconsole.hpp"
 #include "uart_log.hpp"
 #include "uconsole.hpp"
 #include "vc_mailbox.hpp"
@@ -1369,6 +1370,7 @@ uint32_t bring_up() noexcept {
         g->host.enableInterrupts();
     }
     if (!kpi_IOCreateThread(worker, nullptr)) return 8u;
+    uconsole::use_kernel_input();
     auto *provider = make_provider();
     if (!provider) return 9u;
     return start_controller(provider) ? 0u : 10u;
