@@ -766,6 +766,19 @@ swaps the two for a built-in panel.
   reports `kern.hv_vmm_present` as 0 to WindowServer and to the brightness
   service, see [runtime.md](runtime.md).
 
+**True Tone.** The uConsole has no light sensor, so macOS must not offer True Tone.
+CoreBrightness still does so for a built-in panel without a sensor: it assumes a
+Mac whose sensor lost its calibration in a repair. It skips that assumption when
+the device tree states that the machine has no color sensor. It reads
+`als-supports-color` from the children of `/arm-io/aop/iop-aop-nub`, so
+`platform/device-tree/light_sensor.py` adds a child with the value 0. The path
+is named after an Apple coprocessor that the Pi lacks. No driver attaches to it:
+Apple's need an `AppleA7IOPNub` provider, and there is no `als` child, which would
+announce a light sensor. All boards get the entry because the image is universal.
+CoreBrightness asks only for a built-in panel, so nothing changes on HDMI.
+Apple's boot argument `als_R2R_supported=0` was tried first and does not work: in
+26B131 it counts only for the first query, and later ones answer "supported".
+
 **Lid.** The uConsole has no lid sensor and Pectin publishes no
 `AppleClamshellState`, so nothing should trigger lid behavior.
 

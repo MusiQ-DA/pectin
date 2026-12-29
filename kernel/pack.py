@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from image import BootArguments, ImageLayout, align64, keep_panic_log
 from appledt import DeviceTree, Property
 from heat_sensor import add_heat_sensor
+from light_sensor import add_light_sensor
 from usb_bridge import add_usb_bridge
 from nvram import NVRAMBootSpec, empty_bank
 
@@ -412,6 +413,7 @@ def main():
         raise ValueError("Missing linked Apple USB MSI frame")
     add_usb_bridge(dt, frame_pa)
     add_heat_sensor(dt)
+    add_light_sensor(dt)
     # /product/util is the Apple Virtual Platform util-storage region map. Only
     # AppleVirtIOUtilStorageDevice consumes it (it matches a VirtIO device the Pi does not have:
     # 0 instances), but AppleNVMe.framework's AppleNVMeDeviceSupportsPanicLogAccess() returns 1
