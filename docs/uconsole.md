@@ -1100,7 +1100,7 @@ modem, and System Settings has no page for it. The service and app need no chang
 **The app's interface.** The service answers on the app's socket, `/var/run/j418_basebandd.sock`, with the names and fields
 in [interface.txt](../third_party/macosonipad/interface.txt). Only administrators can use the socket. The app keeps its
 own names, which is the price of using it unmodified and following its updates. A
-[daily workflow](../.github/workflows/cellular-app.yml) builds new revisions, stops when the interface changes, and puts
+[daily workflow](../.github/workflows/cellular-app.yml) looks for new revisions, stops when the interface changes, and puts
 the moved pin on the branch `cellular-next` for a test on a uConsole.
 
 Verified on a uConsole on LTE: IPv4 and IPv6, turning off and on in the app, a wrong and a corrected APN, reconnecting
@@ -1114,6 +1114,11 @@ module without a SIM.
 them into the port, compiles the drivers, runs the host tests that need no Apple files and publishes the result as the
 branch `uconsole-next`. `uconsole-next` is **not tested on a uConsole**. Build and try it, then move `uconsole-cm5` to it.
 A conflict or a failed test opens an issue instead. Resolve it by merging `upstream/main` into `uconsole-cm5` by hand.
+
+The check runs on Linux, because GitHub often has no free Mac. [linux.sh](../tools/uconsole/ci/linux.sh) installs LLVM and
+[stand-ins](../tools/uconsole/ci/apple-compiler) for Apple's compiler commands. Six tests need macOS: `run_bootdev_tests`,
+`run_nvstore_tests`, `run_ethernet_tests`, `run_startup_tests`, `run_usb_device_tests` and `test_boot`. A second job runs
+everything on a Mac when one is free. The result doesn't wait for it, but a failure there opens an issue too.
 
 GitHub runs schedules only from the default branch, and turns them off in a repository without activity for 60 days.
 
