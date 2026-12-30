@@ -42,7 +42,7 @@ timebase:
 verify:
 	python3 -B tests/runtime.py
 
-test: verify test-notices test-fileset test-drivers test-wifi test-metal test-metal-intel test-graphics test-hevc test-boot
+test: verify test-notices test-fileset test-drivers test-wifi test-metal test-metal-intel test-graphics test-hevc test-boot test-cellular
 
 .PHONY: test-notices
 test-notices:
@@ -51,6 +51,10 @@ test-notices:
 .PHONY: test-boot
 test-boot:
 	python3 -B tests/test_boot.py
+
+.PHONY: test-cellular
+test-cellular:
+	python3 -B -m unittest discover -s tests -p test_cellular.py
 
 .PHONY: test-fileset
 test-fileset:

@@ -1,0 +1,56 @@
+path /var/run/j418_basebandd.sock
+path /var/run/j418_cellular_state.json
+notification com.macosonipad.cellular.changed
+notification com.macosonipad.cellular.ipc
+notification com.macosonipad.cellular.off
+notification com.macosonipad.cellular.on
+notification com.macosonipad.cellular.state
+command "set-apn \(a.isEmpty ? "-" : a) \(ipFamily) \(u.isEmpty ? "-" : u) \(p.isEmpty ? "-" : p) \(authType)"
+command "set-roaming \(allowRoaming ? 1 : 0)"
+command "status"
+command enabled ? "enable" : "disable"
+state booting
+state connected
+state connecting
+state error
+state no_sim
+state registered
+state roaming_blocked
+state searching
+state suspended
+status allow_roaming: Bool
+status apn: String
+status auth_type: UInt32
+status carrier: String
+status cid: Int
+status configured_apn: String
+status dns1: String
+status dns2: String
+status enabled: Bool
+status interface: String
+status ip4: String
+status ip6: String
+status ip_family: UInt32
+status last_error: String
+status mcc: UInt32
+status mnc: UInt32
+status mtu: UInt32
+status rat: String
+status registered: Bool
+status roaming: Bool
+status rx_bytes: UInt64
+status rx_pkts: UInt64
+status service_active: Bool
+status signal_bars: Int
+status signal_dbm: Int
+status sim_ready: Bool
+status state: String
+status tx_bytes: UInt64
+status tx_pkts: UInt64
+status username: String
+state bit Connected  : UInt64 = 1 << 2
+state bit Connecting : UInt64 = 1 << 3
+state bit NoSim      : UInt64 = 1 << 4
+state bit On         : UInt64 = 1 << 0
+state bit RoamingBlk : UInt64 = 1 << 5
+state bit Valid      : UInt64 = 1 << 1

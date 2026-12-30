@@ -1066,6 +1066,48 @@ Add the [built-in audio output](#built-in-audio) on RP1; document limitations; r
 suite and hardware regression matrix; prepare upstream PR(s) with reference
 notes and acknowledgments.
 
+## Mobile data
+
+ClockworkPi's 4G module is a SIMCom SIM7600G-H on the internal USB hub. `tools/uconsole/cellular/` makes it work in
+macOS. It is optional and installed separately, because most uConsoles have no module.
+
+| Part | What it does |
+| --- | --- |
+| Apple's `AppleUserECM` driver | Carries the data. The module shows up as an Ethernet adapter, for example `en2`. |
+| [service.c](../tools/uconsole/cellular/service.c) | Runs as root. Turns the module on and off, sets the APN, reads the SIM, network and signal. |
+| [Cellular Data](../third_party/macosonipad/) | The menu bar app and Control Center switch of macOSOniPad, built unmodified. |
+
+**Power.** GPIO24 and GPIO15 control the module, with the order and times of ClockworkPi's `uconsole-4g-cm5`. macOS gives
+a pin back when the program that claimed it closes, so the service keeps its connection open. The module is off when
+mobile data is off, and during sleep. From off to connected takes 26 to 33 seconds.
+
+**USB mode.** The module starts as product `9001`, a set of ports that no macOS driver takes. The service switches it once
+to `9018`, a standard Ethernet adapter (CDC ECM), with `AT+CUSBPIDSWITCH=9018,1,1`. The module remembers this, so Debian
+sees the new mode too. `AT+CUSBPIDSWITCH=9001,1,1` switches back. The AT commands go over interface 2 in both modes.
+
+**Network settings.** The service adds the adapter as "Cellular", last in the service order, so Wi-Fi and Ethernet stay
+the first choice. An existing entry for the adapter is kept. The APN and its password are in the module and in
+`/Library/Preferences/org.pectin.uconsole.cellular.plist`, which only root can read.
+
+**Roaming.** The module connects by itself wherever it finds a network, and has no setting against it. When roaming is not
+allowed the service turns the radio off as soon as it sees a foreign network, and looks again every 15 minutes. Until then
+the adapter is usable for a few seconds. Taking the interface down instead also stops the traffic, but the module then
+doesn't report its link again until it restarts.
+
+**Why not CommCenter.** macOS still contains it, but starts it only on some Intel Macs. It has no code that looks for a USB
+modem, and System Settings has no page for it. The service and app need no change to Apple's files.
+
+**The app's interface.** The service answers on the app's socket, `/var/run/j418_basebandd.sock`, with the names and fields
+in [interface.txt](../third_party/macosonipad/interface.txt). Only administrators can use the socket. The app keeps its
+own names, which is the price of using it unmodified and following its updates. A
+[daily workflow](../.github/workflows/cellular-app.yml) builds new revisions, stops when the interface changes, and puts
+the moved pin on the branch `cellular-next` for a test on a uConsole.
+
+Verified on a uConsole on LTE: IPv4 and IPv6, turning off and on in the app, a wrong and a corrected APN, reconnecting
+after sleep, and the roaming block with a build that pretends to roam. macOS runs the app's
+Control Center switch with its ad hoc signature. **Not tested:** a real foreign network, a SIM with a PIN, 3G and 2G, and a
+module without a SIM.
+
 ## Following upstream
 
 [uconsole-upstream.yml](../.github/workflows/uconsole-upstream.yml) looks for new upstream commits every day. It merges

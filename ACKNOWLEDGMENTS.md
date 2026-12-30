@@ -40,6 +40,12 @@ The composition for the uConsole's panel ([writeback.hpp](drivers/display/writeb
 
 The registers and scaling of the AXP228 ([axp228_regs.hpp](drivers/power/axp228_regs.hpp)) were checked against the `axp20x` drivers in [Raspberry Pi’s Linux kernel](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/include/linux/mfd/axp20x.h), and the charge LED setting against ClockworkPi’s changes to them in the patch above. No code was copied.
 
+## uConsole mobile data
+
+**Lessica's [cellular branch of macOSOniPad](https://github.com/Lessica/macOSOniPad/tree/research/j418-cellular)** provides the menu bar app and Control Center switch, under its MIT license. [build.sh](third_party/macosonipad/build.sh) builds the [pinned revision](third_party/macosonipad/source.sh) without changes and puts the license in the app. Pectin's [service](tools/uconsole/cellular/service.c) is an independent implementation for a different modem. Its commands, status fields and notifications follow that project's `j418_basebandd.c` and `j418_sc.m`, so the app can use it.
+
+The pins and times that turn the module on and off come from ClockworkPi's `uconsole-4g-cm5` script. The AT commands come from SIMCom's SIM7500 and SIM7600 command manual.
+
 ## uConsole audio
 
 The driver for RP1's audio output ([rp1_audio.hpp](drivers/audio/rp1_audio.hpp)) is an independent implementation. Registers, their values and the start order were checked against [`rp1_aout`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/sound/soc/raspberrypi/rp1_aout.c), [`dw-axi-dmac`](https://github.com/raspberrypi/linux/tree/rpi-6.12.y/drivers/dma/dw-axi-dmac) and [`clk-rp1`](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/clk/clk-rp1.c) in Raspberry Pi’s Linux kernel, the block interrupt bit against [Zephyr’s DMA driver](https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/dma/dma_dw_axi.c), and clocks and pins against Raspberry Pi’s RP1 datasheet. The wiring comes from [ClockworkPi’s schematic and scripts](https://github.com/clockworkpi/uConsole). No code was copied.

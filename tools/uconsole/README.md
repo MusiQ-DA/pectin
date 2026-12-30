@@ -27,6 +27,21 @@ put the microSD card into a Mac and install a working build:
 ./tools/uconsole/update-pectin-sd.sh
 ```
 
+## Use the 4G module
+
+Build on the Mac with Xcode, then copy `build/cellular/package` to the uConsole and install it there:
+
+```sh
+./tools/uconsole/cellular/build.sh       # on the Mac
+sudo ./install.sh                        # on the uConsole, in the copied folder
+```
+
+Mobile data starts turned off. Open **Cellular Data** from Applications, enter the APN of your provider and turn it on.
+The module keeps its APN and USB mode, also for Debian. `sudo ./install.sh remove` removes the service and the app. How it
+works and what is untested is in [docs/uconsole.md](../../docs/uconsole.md#mobile-data).
+
+`third_party/macosonipad/follow.sh` shows whether the app has a new revision, and `--update` moves to it.
+
 ## Move from the microSD card to the NVMe drive
 
 [move-to-nvme.sh](move-to-nvme.sh) runs on the uConsole, in macOS. It **erases the NVMe drive**, including a Debian or
