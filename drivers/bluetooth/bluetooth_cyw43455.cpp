@@ -6,10 +6,7 @@
 #include "h4.hpp"
 #include "../serial/stream.hpp"
 #include "eth_rp1_macb.hpp"
-#include "gio_pins.hpp"
 #include "platform.hpp"
-#include "power_plane.hpp"
-#include "suspend_bcm2712.hpp"
 #include "radio_boot_data.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -88,11 +85,6 @@ struct alignas(8) BtUartService {
     MmioRegion uarta;
     MmioRegion hcd;
 
-    /* What starting the chip again after a sleep takes, from the first start. */
-    uint32_t line, modem;   /* LCR and MCR as they read back */
-    uint8_t address[6];     /* BD_ADDR, the same for every start: pairings depend on it */
-    bool is_d0;
-
     uint8_t *rx_buf;
     uint32_t rx_head;
     uint32_t rx_tail;
@@ -115,12 +107,12 @@ struct alignas(8) BtUartService {
     bool acquired;
     bool active;
     bool is_bluetool;
-    bool hw_ready;    /* the chip runs its firmware, and the worker has the UART */
-    bool restart_due; /* a sleep took the power: the worker has to start the chip */
-    bool restarting;  /* it does */
-    bool cut_off;     /* the port has been open since before that. The chip knows nothing of this session. */
+    bool hw_ready;
     bool irq_enabled;
     bool irq_pending;
+    bool pumping; /* the worker runs */
+    bool sleep_requested;
+    bool asleep;
     IOSimpleLock *irq_lock;
     IOService *irq_nub;
 
@@ -143,6 +135,7 @@ struct alignas(8) BtUartService {
     uint32_t rx_chan;
     uint32_t tx_chan;
     uint32_t worker_chan;
+    uint32_t sleep_chan;
 
     uint64_t total_tx_bytes;
     uint64_t total_rx_bytes;
@@ -161,7 +154,6 @@ void rwm32(const MmioRegion &r, uint32_t off, uint32_t mask, uint32_t val) noexc
 }
 
 void configure_pinctrl(const MmioRegion &pinctrl, bool is_d0) noexcept {
-    GioPins held;
     if (is_d0) {
         /* BCM2712 D0 (Pi 5 rev 1.1+):
          *   mux reg 2 (+0x08): GPIO 24..27 (bits 0..15) -> fsel=4 (uart0); GPIO 29 (bits 20..23) -> 0 (gpio)
@@ -179,17 +171,11 @@ void configure_pinctrl(const MmioRegion &pinctrl, bool is_d0) noexcept {
 
 void power_cycle_cyw43455(const MmioRegion &gio) noexcept {
     /* Push-pull output on GPIO 29 (BT_ON, active HIGH): LOW 50 ms -> HIGH 150 ms */
-    {
-        GioPins held;
-        rwm32(gio, kGioOden, kBtOnBit, 0u);
-        rwm32(gio, kGioData, kBtOnBit, 0u);
-        rwm32(gio, kGioIodir, kBtOnBit, 0u);
-    }
+    rwm32(gio, kGioOden, kBtOnBit, 0u);
+    rwm32(gio, kGioData, kBtOnBit, 0u);
+    rwm32(gio, kGioIodir, kBtOnBit, 0u);
     kpi_IOSleep(50u);
-    {
-        GioPins held;
-        rwm32(gio, kGioData, kBtOnBit, kBtOnBit);
-    }
+    rwm32(gio, kGioData, kBtOnBit, kBtOnBit);
     kpi_IOSleep(150u);
 }
 
@@ -349,7 +335,7 @@ bool map_hcd(MmioRegion &hcd) noexcept {
     return true;
 }
 
-bool upload_cyw43455_firmware(const MmioRegion &uarta, const MmioRegion &hcd, const uint8_t (&mac)[6]) noexcept {
+bool upload_cyw43455_firmware(const MmioRegion &uarta, const MmioRegion &hcd) noexcept {
     uint8_t resp[32];
     uint32_t rlen = 0;
 
@@ -416,6 +402,10 @@ bool upload_cyw43455_firmware(const MmioRegion &uarta, const MmioRegion &hcd, co
     }
 
     /* 7. Program unique Raspberry Pi 5 BD_ADDR (LSB-first per Broadcom 0xfc01) */
+    uint8_t mac[6] = {0x02u, 0x27u, 0x12u, 0x43u, 0x45u, 0x55u};
+    if (mbox::get_board_mac(mac) || eth::get_mac_address(mac)) {
+        mac[5] ^= 0x01u; /* Preserve Raspberry Pi OUI; distinct from en0 Ethernet MAC */
+    }
     const uint8_t bd_le[6] = {mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]};
     if (hci_cmd_sync(uarta, 0xfc01u, bd_le, 6u, resp, sizeof(resp), &rlen, 500u)) {
         klog("[pectin:bluetooth] BD_ADDR=%02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -433,20 +423,6 @@ bool upload_cyw43455_firmware(const MmioRegion &uarta, const MmioRegion &hcd, co
     }
     klog("[pectin:bluetooth] Operational 3,000,000 baud H4 link verified\n");
     return true;
-}
-
-/* From the reset of the chip to its firmware on the 3 Mbps link. The caller alone uses the UART meanwhile. */
-bool start_chip(BtUartService *s) noexcept {
-    configure_pinctrl(s->pinctrl, s->is_d0);
-    for (unsigned attempt = 0; attempt < 2u; ++attempt) {
-        power_cycle_cyw43455(s->gio);
-        uarta_set_baud(s->uarta, kBaudInit);
-        if (!upload_cyw43455_firmware(s->uarta, s->hcd, s->address)) continue;
-        s->line = s->uarta.rd32(kUartLcr);
-        s->modem = s->uarta.rd32(kUartMcr);
-        return true;
-    }
-    return false;
 }
 
 /* --------------------------------------------------------------------------
@@ -500,11 +476,10 @@ void tx_update_state_locked(BtUartService *s) noexcept {
  * pauses CYW43455 cleanly whenever the ring approaches full. */
 uint32_t rx_pump_locked(BtUartService *s) noexcept {
     uint32_t n = 0u;
-    if (!s->hw_ready) return 0u;
     while (n < 64u && (kRxRingSize - s->rx_count) >= 260u) {
         if ((s->uarta.rd32(kUartLsr) & kLsrDr) == 0u) break;
         const uint8_t b = static_cast<uint8_t>(s->uarta.rd32(kUartRbrThrDll) & 0xffu);
-        if (s->receiver.idle()) s->rx_deliver = s->acquired && s->active && !s->is_bluetool && !s->cut_off;
+        if (s->receiver.idle()) s->rx_deliver = s->acquired && s->active && !s->is_bluetool;
         s->receiver.receive(b, s->reports, [s](const uint8_t *bytes, uint32_t count) {
             if (s->rx_deliver) rx_push_locked(s, bytes, count);
         });
@@ -535,34 +510,6 @@ void tx_discard_locked(BtUartService *s) noexcept {
     s->tx_tail = (s->tx_head + n) % kTxRingSize;
     s->bt_cmd_len = 0u;
     tx_update_state_locked(s);
-}
-
-/* Nobody will read the queue, and the chip no longer has the start of a packet. */
-void tx_forget_locked(BtUartService *s) noexcept {
-    s->tx_head = s->tx_tail = s->tx_count = 0u;
-    s->sent = {};
-    tx_update_state_locked(s);
-}
-
-/* The chip has forgotten its connections, keys and settings, and only bluetoothd can set them up again. It does so for
- * an HCI Hardware Error event (Bluetooth Core, Vol 4, Part E §7.7.16): bluetoothd of 26B131 makes up the same event
- * when the UART fails it, then exits, and launchd starts it again. Closing the port under it would not do: its reader
- * ends without a word and nothing replaces it. It takes any code from 1 to 0xef for an unknown error, and the others for
- * faults of its own transport. A packet that the power loss cut short swallows the event, but then bluetoothd runs into
- * its own time limit for the rest and takes the same way. */
-void chip_lost_locked(BtUartService *s) noexcept {
-    static constexpr uint8_t kHardwareError[] = {0x04u, 0x10u, 0x01u, 0x01u};
-    s->hw_ready = false;
-    s->restart_due = true;
-    s->receiver = {};
-    s->rx_deliver = false;
-    s->reports.openCancels = 0u;
-    s->reports.completionDue = false;
-    s->bt_cmd_len = 0u;
-    tx_forget_locked(s);
-    if (!s->acquired || s->cut_off) return;
-    s->cut_off = true;
-    if (s->active && !s->is_bluetool) rx_push_locked(s, kHardwareError, sizeof(kHardwareError));
 }
 
 /* BlueTool probe shim (ONLY active when /usr/sbin/BlueTool holds /dev/cu.BLTH).
@@ -672,43 +619,6 @@ void bt_wake_worker_locked(BtUartService *s) noexcept {
     kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
 }
 
-/* A sleep with power leaves the UART as it was, and Bluetooth goes on. Without power the UART is back at its
- * reset values, and the chip has lost its firmware. Starting it takes longer than macOS should wait here. */
-IOReturn system_power(void *target, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
-    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
-    auto *s = static_cast<BtUartService *>(target);
-    kpi_IOLockLock(s->lock);
-    const uint32_t line = s->uarta.rd32(kUartLcr), modem = s->uarta.rd32(kUartMcr);
-    /* One that was being started when the board fell asleep has to be started from the beginning. */
-    const bool lost = power::lost_power() || s->restarting || !s->hw_ready || line != s->line || modem != s->modem;
-    if (lost) {
-        chip_lost_locked(s);
-        bt_wake_worker_locked(s);
-    }
-    kpi_IOLockUnlock(s->lock);
-    if (lost) klog("[pectin:bluetooth] wake: the chip starts again (LCR=0x%x MCR=0x%x)\n", line, modem);
-    return kIOReturnSuccess;
-}
-
-/* From the worker, which nobody else shares the UART with while hw_ready is off. */
-void restart_chip(BtUartService *s) noexcept {
-    power::Doing step(power::bluetooth);
-    kpi_IOLockLock(s->lock);
-    s->restart_due = false;
-    s->restarting = true;
-    kpi_IOLockUnlock(s->lock);
-    const bool ok = start_chip(s);
-    kpi_IOLockLock(s->lock);
-    s->restarting = false;
-    if (!s->restart_due) {
-        s->hw_ready = ok;
-        s->last_rx_us = now_usec();
-        kpi_IOLockWakeup(s->lock, &s->acquire_chan, false);
-    }
-    kpi_IOLockUnlock(s->lock);
-    klog("[pectin:bluetooth] wake: %s\n", ok ? "ready" : "NOT ready");
-}
-
 void setup_uarta_irq(BtUartService *s) noexcept {
     s->irq_lock = kpi_IOSimpleLockAlloc();
     if (!s->irq_lock) return;
@@ -729,6 +639,40 @@ void setup_uarta_irq(BtUartService *s) noexcept {
     klog("[pectin:bluetooth] UARTA interrupt enabled (GIC INTID=%u)\n", kUartaIntId);
 }
 
+bool start_chip(BtUartService *s) noexcept {
+    for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+        power_cycle_cyw43455(s->gio);
+        uarta_set_baud(s->uarta, kBaudInit);
+        if (upload_cyw43455_firmware(s->uarta, s->hcd)) return true;
+    }
+    return false;
+}
+
+/* The chip loses its firmware and everything macOS told it. The lock stays taken while
+ * the firmware loads, because nobody else may read the UART then. */
+void sleep_locked(BtUartService *s) {
+    s->uarta.wr32(kUartIerDlh, 0x00u);
+    rwm32(s->gio, kGioData, kBtOnBit, 0u);
+    s->asleep = true;
+    kpi_IOLockWakeup(s->lock, &s->sleep_chan, false);
+    while (s->sleep_requested) kpi_IOLockSleep(s->lock, &s->worker_chan, kThreadUnint);
+    s->asleep = false;
+
+    s->receiver = {};
+    s->sent = {};
+    rx_discard_locked(s);
+    tx_discard_locked(s);
+    if (!start_chip(s)) {
+        klog("[pectin:bluetooth] CYW43455 did not start after sleep\n");
+        return;
+    }
+    /* Bluetooth Core, Vol 4, Part E, 7.7.16 Hardware Error. bluetoothd restarts itself on it and
+     * sets the chip up from the start. It treats code 1 as an unknown error. A failed read would
+     * only end its reader thread. */
+    static constexpr uint8_t kHardwareError[] = {0x04u, 0x10u, 0x01u, 0x01u};
+    if (s->acquired && s->active && !s->is_bluetool) rx_push_locked(s, kHardwareError, sizeof(kHardwareError));
+}
+
 /* --------------------------------------------------------------------------
  * Background UART I/O pump thread (interrupt-driven). It keeps reading while the port is
  * closed. Otherwise RTS stops the chip in the middle of a packet, and the rest of it
@@ -740,14 +684,7 @@ void bt_io_worker(void *arg) {
 
     for (;;) {
         kpi_IOLockLock(s->lock);
-        if (!s->hw_ready) {
-            const bool due = s->restart_due;
-            /* After a failed start only the next wake can help. */
-            if (!due) (void)kpi_IOLockSleep(s->lock, &s->worker_chan, kThreadUnint);
-            kpi_IOLockUnlock(s->lock);
-            if (due) restart_chip(s);
-            continue;
-        }
+        if (s->sleep_requested) sleep_locked(s);
         bool did_work = false;
         const auto before = s->reports;
 
@@ -834,10 +771,8 @@ OSObject *bt_meta_alloc(const OSMetaClass *) { return reinterpret_cast<OSObject 
 IOReturn bt_acquire_port(void *self, bool sleep) {
     auto *s = static_cast<BtUartService *>(self);
     kpi_IOLockLock(s->lock);
-    /* bluetoothd comes back while the chip still starts. Its open waits, whatever it asked for: the start ends
-     * by itself after a few seconds, and what bluetoothd sent before that would be lost. */
-    while (s->acquired || s->restart_due || s->restarting) {
-        if (s->acquired && !sleep) {
+    while (s->acquired) {
+        if (!sleep) {
             kpi_IOLockUnlock(s->lock);
             return kIOReturnExclusiveAccess;
         }
@@ -847,17 +782,12 @@ IOReturn bt_acquire_port(void *self, bool sleep) {
             return kIOReturnAborted;
         }
     }
-    if (!s->hw_ready) {
-        kpi_IOLockUnlock(s->lock);
-        return kIOReturnNotReady;
-    }
 
     char pname[32];
     mem_zero(pname, sizeof(pname));
     kpi_proc_selfname(pname, static_cast<int>(sizeof(pname)));
 
     s->acquired = true;
-    s->cut_off = false;
     s->is_bluetool = str_eq(pname, "BlueTool");
     /* The chip sends a packet without pausing. After this much silence a started one
      * was cut short, and waiting for its end would swallow the replies to come. */
@@ -883,7 +813,6 @@ IOReturn bt_release_port(void *self) {
     s->active = false;
     s->acquired = false;
     s->is_bluetool = false;
-    s->cut_off = false;
     s->port_state &= ~(kPdSAcquired | kPdSActive);
     rx_discard_locked(s);
     tx_discard_locked(s);
@@ -1168,7 +1097,6 @@ IOReturn bt_enqueue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
     if (s->is_bluetool) {
         handle_bluetool_tx_locked(s, buffer, size);
         *count = size;
-        if (s->cut_off) tx_forget_locked(s);
         if (s->tx_count > 0u) {
             bt_wake_worker_locked(s);
         }
@@ -1182,10 +1110,6 @@ IOReturn bt_enqueue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *c
             *count = sent;
             kpi_IOLockUnlock(s->lock);
             return kIOReturnNotOpen;
-        }
-        if (s->cut_off) { /* it writes until it has read the hardware error */
-            sent = size;
-            break;
         }
         while (sent < size && s->tx_count < kTxRingSize) {
             s->tx_buf[s->tx_tail] = buffer[sent++];
@@ -1264,16 +1188,11 @@ void bt_bringup_thread(void *arg) {
 
     mbox::Telemetry tel{};
     mbox::query_telemetry(tel);
-    s->is_d0 = platform::is_bcm2712_d0(tel.board_rev);
+    const bool is_d0 = platform::is_bcm2712_d0(tel.board_rev);
     klog("[pectin:bluetooth] Bringing up CYW43455 Bluetooth (BCM2712 %s, board_rev=0x%x)\n",
-         s->is_d0 ? "D0" : "C0", tel.board_rev);
+         is_d0 ? "D0" : "C0", tel.board_rev);
 
-    uint8_t mac[6] = {0x02u, 0x27u, 0x12u, 0x43u, 0x45u, 0x55u};
-    if (mbox::get_board_mac(mac) || eth::get_mac_address(mac)) {
-        mac[5] ^= 0x01u; /* Preserve Raspberry Pi OUI; distinct from en0 Ethernet MAC */
-    }
-    mem_copy(s->address, mac, sizeof(mac));
-
+    configure_pinctrl(s->pinctrl, is_d0);
     if (!start_chip(s)) {
         klog("[pectin:bluetooth] CYW43455 bringup failed; BLTH serial port not registered\n");
         return;
@@ -1289,15 +1208,31 @@ void bt_bringup_thread(void *arg) {
     }
 
     /* Start UART RX/TX pump thread before publishing BLTH to IOSerialBSDClient */
-    kpi_IOCreateThread(bt_io_worker, s);
+    s->pumping = kpi_IOCreateThread(bt_io_worker, s) != nullptr;
     kpi_IOService_registerService(svc, 0u);
-    if (kpi_registerPrioritySleepWakeInterest(system_power, s, nullptr)) suspend::can_resume(suspend::bluetooth);
-    else
-        klog("[pectin:bluetooth] no sleep notices: Bluetooth stays off after a sleep without power\n");
     klog("[pectin:bluetooth] Registered IORS232SerialStreamSync 'BLTH' -> /dev/cu.BLTH ready\n");
 }
 
 }  // namespace
+
+void system_sleep() noexcept {
+    auto *s = g_bt;
+    if (!s || !s->pumping) return;
+    kpi_IOLockLock(s->lock);
+    s->sleep_requested = true;
+    bt_wake_worker_locked(s);
+    while (!s->asleep) kpi_IOLockSleep(s->lock, &s->sleep_chan, kThreadUnint);
+    kpi_IOLockUnlock(s->lock);
+}
+
+void system_wake() noexcept {
+    auto *s = g_bt;
+    if (!s || !s->pumping) return;
+    kpi_IOLockLock(s->lock);
+    s->sleep_requested = false;
+    kpi_IOLockWakeup(s->lock, &s->worker_chan, false);
+    kpi_IOLockUnlock(s->lock);
+}
 
 bool register_bluetooth() noexcept {
     if (g_bt) return true;

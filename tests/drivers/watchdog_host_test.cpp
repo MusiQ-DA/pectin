@@ -1,4 +1,3 @@
-#include "power_plane.hpp"
 #include "watchdog.hpp"
 #include "watchdog_checkins.hpp"
 
@@ -107,6 +106,26 @@ void test_panic() {
     assert(off.power().writes.empty());
 }
 
+void test_sleep() {
+    Dog dog;
+    dog.arm();
+    dog.pause();
+    const auto &writes = dog.power().writes;
+    assert(writes.back().offset == kControl && writes.back().value == 0x5a000000u && !dog.running());
+    dog.timer().values[kCompare / 4] = 0;
+    dog.resume();
+    // The full countdown first, as in arm(). The timer runs again.
+    assert(writes.size() == 5 && writes[3].offset == kCountdown && writes[3].value == 0x5a0f0000u);
+    assert(writes[4].offset == kControl && writes[4].value == 0x5a000020u);
+    assert(dog.timer().values[kCompare / 4] >= kPeriodUs);
+
+    // A watchdog that is off stays off.
+    Dog off;
+    off.pause();
+    off.resume();
+    assert(off.power().writes.empty() && off.timer().writes.empty());
+}
+
 constexpr uint64_t kSecond = 1000000;
 
 void test_already_running() {
@@ -189,50 +208,14 @@ void test_shutdown() {
 
 }  // namespace
 
-static void stuck_sleep() {
-    using namespace pectin::power;
-    for (int i = 0; i < 100; ++i) assert(!stuck(12));            // awake
-    CapabilityChange change{};
-    const auto tell = [&](uint32_t from, uint32_t to, uint32_t flags) {
-        change = {0, 0, flags, 0, from, to};
-        note_sleep(event(capability_change, &change));
-    };
-    tell(0xf, 9, 1), tell(0xf, 9, 2);                            // the screen goes off
-    assert(!changing && !sleeping());
-    note_sleep(event(will_sleep, nullptr));                      // comes with a lit screen only
-    assert(!changing && !sleeping());
-    tell(9, 0, 1);
-    assert(sleeping());
-    for (int i = 0; i < 11; ++i) assert(!stuck(12));
-    tell(9, 0, 2);
-    assert(sleeping());
-    tell(0, 9, 1);
-    assert(!sleeping());                                                                               // the board slept: the count starts anew
-    for (int i = 0; i < 11; ++i) assert(!stuck(12));
-    assert(stuck(12));
-    tell(0, 9, 2);
-    for (int i = 0; i < 100; ++i) assert(!stuck(12));
-    tell(9, 0, 1);
-    tell(9, 9, 2);                                               // called off
-    assert(!changing && !sleeping());
-    tell(9, 0, 1);
-    note_sleep(event(will_not_sleep, nullptr));
-    for (int i = 0; i < 100; ++i) assert(!stuck(12) && !sleeping());
-    {
-        Doing one(gpu), two(usb);
-        assert(steps == (gpu | usb));
-    }
-    assert(!steps);
-}
-
 int main() {
-    stuck_sleep();
     test_not_armed_by_itself();
     test_interrupt();
     test_countdown();
     test_stop_is_final();
     test_stop_is_bounded();
     test_panic();
+    test_sleep();
     test_already_running();
     test_open_timeout();
     test_no_limit_before_the_first_check_in();

@@ -9,5 +9,5 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefin
 cd "$here/../.."
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     -Itests/drivers/bluetooth_mock -Idrivers/bluetooth -Idrivers/ethernet -Ikernel/runtime \
-    -Iplatform/bcm2712 -Idrivers/power tests/drivers/bluetooth_port_test.cpp -o "$work/port"
+    -Iplatform/bcm2712 tests/drivers/bluetooth_port_test.cpp -o "$work/port"
 "$work/port"

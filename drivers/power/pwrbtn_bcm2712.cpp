@@ -14,9 +14,7 @@
 #include "pwrbtn_bcm2712.hpp"
 
 #include "brightness_uconsole.hpp"
-#include "gio_pins.hpp"
 #include "platform.hpp"
-#include "suspend_bcm2712.hpp"
 #include "pwrbtn_kpi_slots.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -85,7 +83,7 @@ struct State {
     bool irq_enabled;
     bool axp;
     bool axp_pressed;
-    bool woken;  /* set by the interrupt handler, taken by the timer */
+    bool woken; /* set by the interrupt handler or after deep sleep, taken by the timer */
     bool silent; /* uConsole: the interrupt is off until the timer has cleared the AXP228's event */
     bool wakes;
     unsigned intid;
@@ -226,16 +224,13 @@ void setup_pwr_irq() noexcept {
         (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
         return;
     }
-    {
-        GioPins held;
-        const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
-                                           g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
-        const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
-        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
-        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
-        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
-        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
-    }
+    const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
+                                       g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
+    const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
+    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
     g.l2.wr32(kGioL2MaskClear, 1u);
     g.irq_enabled = true;
     g.wakes = el2_call(kEndsSleep) == 0;
@@ -258,20 +253,6 @@ void listen_again() noexcept {
     __atomic_store_n(&g.silent, false, __ATOMIC_RELEASE);
     (void)el2_call(kEndsNextSleep, false);
     header::listen_to_board();
-}
-
-IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
-    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
-    power::Doing step(power::axp228);
-    uconsole::wake();
-    power::note(0x20u);
-    if (power::lost_power()) klog("[pectin:suspend] the board was without power\n");
-    if (g.irq_enabled) header::watch_board_again();
-    if (suspend::timed()) {     /* no key ended it */
-        __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
-        (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
-    }
-    return kIOReturnSuccess;
 }
 
 /* RP1 reports all pins of the header's bank with one interrupt, so a pin that an app watches
@@ -381,6 +362,15 @@ bool make_class() noexcept {
 
 }  // namespace
 
+// Only the button ends a deep sleep, and the firmware keeps the press. Report
+// one, so that macOS turns the display on as well.
+void system_wake() noexcept {
+    if (!g.started) return;
+    if (g.axp) header::watch_board_again();
+    __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
+    (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
+}
+
 bool start() noexcept {
     if (g.started) return true;
     int arg = 1;
@@ -446,7 +436,6 @@ bool start() noexcept {
     kpi_IORegistryEntry_setPropBool(svc, "Armed", false);
     kpi_IORegistryEntry_setPropBool(svc, "ButtonDown", false);
     kpi_IORegistryEntry_setPropU64(svc, "PressCount", 0u, 32u);
-    suspend::publish(svc);
 
     /* IOHIDEventService::start runs handleStart, takes getWorkLoop(), publishes the HID properties
      * and registers the service (kIOServiceAsynchronous) itself. */
@@ -458,8 +447,6 @@ bool start() noexcept {
     if (g.axp) {
         if (!power::join(svc)) klog("[pectin:power] uConsole not in power plane; AXP power-off hook inactive\n");
         setup_axp_irq();
-        if (!kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr))
-            klog("[pectin:power] AXP228 bus: no notice of sleep\n");
     } else {
         setup_pwr_irq();
     }

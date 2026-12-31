@@ -1,5 +1,4 @@
 #include "watchdog.hpp"
-#include "power_plane.hpp"
 #include "vma2_kpi.hpp"
 #include "watchdog_service.hpp"
 
@@ -12,10 +11,6 @@ PlatformHaltFn next_halt;
 void interrupt(OSObject *, void *, IOService *, int) noexcept {
     dog.tick(!never_started());
     enforce_checkins();
-    /* Sleeping and waking take a few seconds. Apps have at most 30 to agree. */
-    if (power::stuck(60000000u / kPeriodUs))
-        panic("macOS did not finish %s in 60 seconds (drivers at work: 0x%x)", power::sleeping() ? "falling asleep" : "waking up",
-              __atomic_load_n(&power::steps, __ATOMIC_ACQUIRE));
 }
 
 int halt(unsigned type) noexcept {
@@ -84,8 +79,7 @@ void start() noexcept {
     publish_service();
 }
 
-void wake() noexcept {
-    if (dog.ticks() && power::lost_power()) dog.schedule(1000u);
-}
+void system_sleep() noexcept { dog.pause(); }
+void system_wake() noexcept { dog.resume(); }
 
 }  // namespace pectin::watchdog

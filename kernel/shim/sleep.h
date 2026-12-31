@@ -24,12 +24,6 @@ static inline int has_lines(const LineSet set) {
     return 0;
 }
 
-static inline unsigned first_line(const LineSet set) {
-    for (unsigned i = 0; i < SleepWords; ++i)
-        if (set[i]) return i * 32 + (unsigned)__builtin_ctz(set[i]);
-    return 0;
-}
-
 // A real power-off loses these too. Left pending, they would end every WFI.
 static inline void drop_software_interrupts(volatile uint32_t *bank) {
     for (unsigned i = 0; i < 4; ++i) bank[SoftwarePendingClear + i] = UINT32_MAX;
@@ -50,27 +44,6 @@ static inline void restore_interrupts(volatile uint32_t *bank, const LineSet sav
         bank[EnableClear + i] = ~saved[i];
         bank[EnableSet + i] = saved[i];
     }
-}
-
-// A suspend to RAM powers the distributor off, which also loses how each shared
-// interrupt is routed. Priorities are the same for all and set at every start.
-enum { Targets = 0x800 / 4, Trigger = 0xc00 / 4 };
-
-typedef struct {
-    LineSet enabled;
-    uint32_t targets[SleepWords * 8], trigger[SleepWords * 2];
-} Distributor;
-
-static inline void save_distributor(volatile uint32_t *bank, Distributor *state) {
-    for (unsigned i = 0; i < SleepWords; ++i) state->enabled[i] = bank[EnableSet + i];
-    for (unsigned i = 8; i < SleepWords * 8; ++i) state->targets[i] = bank[Targets + i];
-    for (unsigned i = 1; i < SleepWords * 2; ++i) state->trigger[i] = bank[Trigger + i];
-}
-
-static inline void restore_distributor(volatile uint32_t *bank, const Distributor *state) {
-    for (unsigned i = 1; i < SleepWords * 2; ++i) bank[Trigger + i] = state->trigger[i];
-    for (unsigned i = 8; i < SleepWords * 8; ++i) bank[Targets + i] = state->targets[i];
-    restore_interrupts(bank, state->enabled);
 }
 
 // The power manager's watchdog counts on while no core can refill it. See platform/bcm2712/watchdog.hpp.

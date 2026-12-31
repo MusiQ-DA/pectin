@@ -58,11 +58,10 @@ sd::Queueing sd_queueing() noexcept;
 
 // True when config.txt makes the USB-C port a USB device.
 bool usb_c_device() noexcept;
+// True when it makes the port a USB host.
+bool usb_c_host() noexcept;
 // Whether cmdline.txt loads snd-dummy.
 bool dummy_audio() noexcept;
-
-// The bootloader can suspend to RAM, and kernel/shim/board.h knows this chip (D0).
-bool suspends_to_ram() noexcept;
 
 // The power supply as the bootloader describes it.
 const supply::Supply &power_supply() noexcept;

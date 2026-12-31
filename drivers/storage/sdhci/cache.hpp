@@ -121,48 +121,30 @@ bool save(Queue &queue, Host &host, Registers performance, Cache &cache) noexcep
     return !cache.lost && !cache.unsaved;
 }
 
+// Save everything and announce that the power goes off. The queue is halted.
+template<class Host>
+bool power_down(Host &host, const Functions &functions, Cache &cache) noexcept {
+    if (cache.unsaved && !cache.flush(host, functions.performance)) return false;
+    // Best effort: everything is saved already.
+    (void)write(host, functions.power, power_setting, 1);
+    (void)shows(host, functions.power, power_status, 1, off_limit);
+    return true;
+}
+
 // Get the card ready to lose its power. Tasks that run may finish, waiting
 // requests fail. Returns whether every finished write is saved. If not, the
 // power has to stay on.
 template<class Queue, class Host>
 bool retire(Queue &queue, Host &host, const Functions &functions, Cache &cache) noexcept {
     if (queue.pause()) {
-        if (cache.unsaved && !cache.flush(host, functions.performance)) {
-            queue.fail();
-            queue.recover();
-        } else {
-            // Best effort: everything is saved already.
-            (void)write(host, functions.power, power_setting, 1);
-            (void)shows(host, functions.power, power_status, 1, off_limit);
+        if (power_down(host, functions, cache)) {
             queue.close();
-        }
-    }
-    return !cache.lost && !cache.unsaved;
-}
-
-// The same before the board sleeps, but waiting requests stay in the queue until wake(). When the card
-// isn't queueing, or no longer, the owner has to keep the requests back itself.
-template<class Queue, class Host>
-bool sleep(Queue &queue, Host &host, const Functions &functions, Cache &cache) noexcept {
-    if (queue.pause()) {
-        if (cache.unsaved && !cache.flush(host, functions.performance)) {
+        } else {
             queue.fail();
             queue.recover();
-        } else {
-            (void)write(host, functions.power, power_setting, 1);
-            (void)shows(host, functions.power, power_status, 1, off_limit);
         }
     }
     return !cache.lost && !cache.unsaved;
-}
-
-// After sleep(). `back` says whether the same card is there again, set up for single requests.
-template<class Queue, class Host>
-void wake(Queue &queue, Host &host, Registers performance, Cache &cache, bool back) noexcept {
-    if (!queue.queueing()) return;
-    if (!back) return queue.close();
-    if (enter(host, performance, cache)) queue.resume();
-    else queue.leave();
 }
 
 } // namespace pectin::sdhci::card

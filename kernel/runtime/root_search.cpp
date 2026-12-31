@@ -9,7 +9,7 @@
 #include "cam_rp1_csi.hpp"
 #include "display_bcm2712.hpp"
 #include "dummy_audio.hpp"
-#include "dwc2_host.hpp"
+#include "usb_uconsole.hpp"
 #include "eth_rp1_macb.hpp"
 #include "fan_rp1.hpp"
 #include "header.hpp"
@@ -26,10 +26,9 @@
 #include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
+#include "sleep.hpp"
 #include "smc_pi5.hpp"
-#include "suspend_bcm2712.hpp"
 #include "sysinfo_pi5.hpp"
-#include "usb_device.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
@@ -111,11 +110,12 @@ void discover_board() {
     mbox::init();
     watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
+    // Before the store, which looks for the startup drive and then for nvram.bin on it.
+    nvram::register_controller();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
     if (!led::start()) klog("[pectin:led] ACT LED left as the firmware set it\n");
     rtc::register_rtc();
-    nvram::register_controller();
     (void)uconsole::init();
     sdhci::register_service();
     nvme::register_nvme();
@@ -155,7 +155,6 @@ void report_media(const char *name, bool selected) {
 void finish_search(bool selected) {
     if (selected) {
         rtc::resume_start();
-        suspend::report();  // before the power button, which shows it in test builds
         pwrbtn::start();
         smc::start();
         battery::start();
@@ -163,6 +162,7 @@ void finish_search(bool selected) {
         // Not earlier, unless config.txt asks for it: a freeze during startup would restart the Pi
         // forever instead of showing where it stopped.
         watchdog::start();
+        sleep::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.
@@ -175,10 +175,10 @@ void finish_search(bool selected) {
     rp1_audio::init();
     cam::init();
     // The uConsole's own driver runs this USB controller as a host, and its power comes through the AXP228.
+    // The image has no room for the drivers of the USB-C port of a Pi 5 as well, see docs/uconsole.md.
     if (uconsole::present()) {
         dwc2_host::init();
     } else {
-        usb::port::start();
         supply::publish();
     }
 }

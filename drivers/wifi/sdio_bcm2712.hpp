@@ -12,11 +12,9 @@ class Bcm2712Host {
 public:
     bool initialize(bool is_d0) noexcept;
     // Switches WLAN off and on again, which discards its firmware. The DAT1 interrupt must be paused.
-    // After a sleep without power, it also sets up the controller and the pins again.
     bool restart() noexcept;
-    // Whether the controller was reset behind the driver's back, by a sleep without power. The card's clock
-    // runs whenever the link is up. Only for the thread that owns the link: a restart stops the clock too.
-    bool lost_power() const noexcept;
+    // Leaves WLAN off until restart(). The DAT1 interrupt must be paused.
+    void turn_off() noexcept;
     ~Bcm2712Host();
 
     bool read(unsigned function, uint32_t address, uint8_t &value) noexcept;
@@ -33,7 +31,6 @@ public:
 private:
     bool bring_up() noexcept;
     void stop_controller() noexcept;
-    void connect_pins() noexcept;
     bool reset(unsigned mask) noexcept;
     bool clock(uint32_t hz) noexcept;
     bool command(unsigned index, uint32_t argument, unsigned flags, uint32_t &response,

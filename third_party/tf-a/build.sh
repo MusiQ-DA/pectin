@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the BCM2712 firmware with a 24 MHz timebase and suspend to RAM from a pinned TF-A git archive.
+# Build the BCM2712 startup code, with a 24 MHz timebase and sleep, from a pinned TF-A git archive.
 set -euo pipefail
 project="$(cd "$(dirname "$0")/../.." && pwd)"
 archive="${PECTIN_INPUTS:-$project/inputs}/tf-a-2.16.0.tar.gz"
@@ -18,7 +18,7 @@ if [[ ! -f "$work/.revision" || "$(cat "$work/.revision")" != "$key" ]]; then
     else
         tar -xf "$archive" -C "$tmp"
     fi
-    (cd "$tmp" && for patch in "${patches[@]}"; do patch -s -p1 --fuzz=0 < "$patch"; done)
+    for patch in "${patches[@]}"; do (cd "$tmp" && patch -s -p1 --fuzz=0 < "$patch"); done
     echo "$key" > "$tmp/.revision"
     rm -rf "$work"
     mv "$tmp" "$work"

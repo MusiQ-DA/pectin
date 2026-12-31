@@ -7,6 +7,6 @@ void start() noexcept;
 // when the line is low, with the pin silent until listen_to_board() is called. One pin at most.
 bool watch_board(unsigned pin, void (*handler)()) noexcept;
 void listen_to_board() noexcept;
-// Sets the pin's interrupt up again after a sleep, which may have taken RP1's power.
+// Sets the pin's interrupt up again after a deep sleep, in which EL2 used the pin.
 void watch_board_again() noexcept;
 }

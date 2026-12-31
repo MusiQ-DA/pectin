@@ -5,7 +5,6 @@
 #include "cyw43455_firmware.hpp"
 #include "vc_mailbox.hpp"
 #if PECTIN_WIFI_NATIVE_RUNTIME
-#include "suspend_bcm2712.hpp"
 #include "wifi_native_registry.hpp"
 #endif
 
@@ -102,7 +101,9 @@ bool identify_chip(sdio::Bcm2712Host &host, Backplane &bus, WlanCores &cores, bo
     return identified;
 }
 
-void start() noexcept {
+}  // namespace
+
+void probe() noexcept {
     int enabled = 1;
     (void)kpi_PE_parse_boot_argn("pi5_wifi", &enabled, sizeof(enabled));
     if (enabled == 0) return;
@@ -170,13 +171,9 @@ void start() noexcept {
     }
 }
 
-}  // namespace
-
-void probe() noexcept {
-    start();
+void set_asleep([[maybe_unused]] bool asleep, [[maybe_unused]] bool deep) noexcept {
 #if PECTIN_WIFI_NATIVE_RUNTIME
-    // The native station restarts a radio that lost its power. Otherwise the radio is off.
-    suspend::can_resume(suspend::wifi);
+    native::set_asleep(asleep, deep);
 #endif
 }
 

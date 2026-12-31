@@ -6,9 +6,7 @@
 #include "rp1_endpoint.hpp"
 #include "rp1_msi.hpp"
 #include "boot_device.hpp"
-#include "uconsole.hpp"
 #include "usb_sleep.hpp"
-#include "suspend_bcm2712.hpp"
 
 namespace pectin::apple_usb {
 namespace {
@@ -34,11 +32,11 @@ unsigned init_state;
 
 struct ActiveHost {
     void *owner;
-    xhci::host::Tuning tuning;
     MmioRegion mmio;
     uint32_t usbsts;
     unsigned interrupters;
     bool online;
+    xhci::host::Tuning tuning;
 };
 constinit ActiveHost hosts[kFunctions]{};
 
@@ -54,7 +52,7 @@ bool bring_up() {
         auto &active = hosts[i];
         if (!active.mmio.map(base + host.offset, 0x10000)) continue;
         active.tuning = tuning[i];
-        const auto caps = xhci::host::probe(active.mmio, tuning[i]);
+        const auto caps = xhci::host::probe(active.mmio, active.tuning);
         if (!caps.valid() || !caps.dwc3() || caps.runtime > 0xffdc || !(active.mmio.rd32(0x10) & 1) ||
             !caps.interrupters || caps.interrupters > rp1::msi::usbLines)
             continue;
@@ -90,25 +88,10 @@ IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsign
     return kIOReturnSuccess;
 }
 
-// Without power for the controllers, macOS saves and restores them itself, as on a Mac. It does not know the
-// settings of the DWC3 core around them, which have to be back before.
-IOReturn restore_cores(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
-    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
-    for (auto &host : hosts)
-        if (host.online && !xhci::host::probe(host.mmio, host.tuning).valid())
-            klog("[pectin:apple-usb] wake: a controller does not answer\n");
-    return kIOReturnSuccess;
-}
-
 // Every event of a controller ends the sleep: a key, a mouse click or movement, a device plugged in.
 void wake_with_usb(void *provider) {
-    while (!uconsole::known()) kpi_IOSleep(20);
-    if (uconsole::present()) {
-        const bool told = kpi_registerPrioritySleepWakeInterest(restore_cores, nullptr, nullptr);
-        if (told) suspend::can_resume(suspend::usb_ports);
-        klog("[pectin:apple-usb] USB %s\n", told ? "is off in sleep" : "gets no notice of sleep");
-        return;
-    }
+    static bool attempted;
+    if (__atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL)) return;
     bool ready = StaysOn::keep(static_cast<IOService *>(provider)) &&
                  kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr);
     for (unsigned i = 0; ready && i < kFunctions; ++i)
@@ -135,6 +118,19 @@ bool publish_interrupt(void *provider, uint32_t vector) {
 }
 
 } // namespace
+
+// The controllers lose their setup while the machine sleeps. Prepare them as
+// at startup before Apple's driver, which runs after this, resets them.
+void system_wake() noexcept {
+    for (unsigned i = 0; i < kFunctions; ++i) {
+        auto &host = hosts[i];
+        if (!host.online) continue;
+        const auto caps = xhci::host::probe(host.mmio, host.tuning);
+        const bool ok = caps.valid() && caps.dwc3() &&
+                        xhci::host::Controller{host.mmio, caps, kpi_IODelay}.prepareHandoff();
+        if (!ok) klog("[pectin:apple-usb] xHCI%u is not ready after sleep\n", i);
+    }
+}
 
 // Shared by the GIC MSI region and PCI bridge in the device tree.
 extern "C" __attribute__((section(".rodata.apple_usb_msi_frame"), aligned(4096), used))
@@ -190,9 +186,7 @@ extern "C" bool pectin_apple_usb_prestart(void *self, void *provider) {
     }
     if (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != ready || !hosts[c].online) return false;
     if (!publish_interrupt(provider, kControllers[c].intid())) return false;
-    static bool attempted;
-    if (!__atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL))
-        (void)kpi_IOCreateThread(wake_with_usb, provider);
+    wake_with_usb(provider);
     __atomic_store_n(&hosts[c].owner, self, __ATOMIC_RELEASE);
     return true;
 }

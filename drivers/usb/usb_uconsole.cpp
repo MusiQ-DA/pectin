@@ -25,17 +25,16 @@
  * little as 1.5 ms before they play, so OUT data is copied again in each of the two
  * frames before its own. The interrupt handler wakes the worker once a frame. */
 
-#include "dwc2_host.hpp"
+#include "usb_uconsole.hpp"
 
-#include "dwc2.hpp"
+#include "dwc2_uconsole.hpp"
 #include "restore.hpp"
 #include "io_sync.hpp"
 #include "power_plane.hpp"
+#include "pwrbtn_bcm2712.hpp"
 #include "keyboard_uconsole.hpp"
 #include "uart_log.hpp"
 #include "uconsole.hpp"
-#include "pwrbtn_bcm2712.hpp"
-#include "suspend_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -242,6 +241,7 @@ struct State {
     uint32_t finished_head, finished_count;
     uint32_t signalled;       /* also the address the worker sleeps on */
     uint32_t port_changed;
+    bool running;
     uint32_t replug;          /* macOS has to drop the devices from before a sleep */
     uint32_t inputs;          /* interrupt transfers reported so far */
     uint32_t errors;          /* transfer errors reported so far */
@@ -528,7 +528,7 @@ Stream *stream_of(const Pipe &p) noexcept {
 unsigned index_of(const Stream &s) noexcept { return static_cast<unsigned>(&s - g->streams); }
 
 Transaction *transactions_of(const AppleUSBHostRequest *r) noexcept {
-    return call<Transaction *>(r, kpi::kSlotUsbReqGetTransactionList);
+    return call<Transaction *>(r, kpi::kSlotUsbReqGetTransactions);
 }
 uint32_t count_of(const AppleUSBHostRequest *r) noexcept {
     return call<uint32_t>(r, kpi::kSlotUsbReqGetNumTransactions);
@@ -1277,9 +1277,9 @@ bool make_classes() noexcept {
     set_vslot(c, kpi::kSlotUsbHcGenerateRawRefMicroframe, reference_microframe);
     set_vslot(c, kpi::kSlotUsbHcCurrentMicroframe, current_microframe);
     set_vslot(c, kpi::kSlotUsbHcReferenceMicroframe, current_microframe);
-    set_vslot(c, kpi::kSlotUsb20SetupSplitRouting, set_route);
-    set_vslot(c, kpi::kSlotUsb20CreateSetAddressPipeGated, create_set_address_pipe);
-    set_vslot(c, kpi::kSlotUsb20AddressInUse, address_in_use);
+    set_vslot(c, kpi::kSlotUsbHc20SetRoute, set_route);
+    set_vslot(c, kpi::kSlotUsbHc20CreateAddressPipe, create_set_address_pipe);
+    set_vslot(c, kpi::kSlotUsbHc20AddressInUse, address_in_use);
 
     set_vslot(r, kpi::kSlotDtorD0, port_destroy);
     set_vslot(r, kpi::kSlotGetMetaClass, port_meta);
@@ -1343,7 +1343,7 @@ IOService *make_provider() noexcept {
     kpi_IORegistryEntry_setPropU64(provider, "AAPL,max-port-current-in-sleep", 500u, 32u);
 
     /* The controller only powers on below a provider that supplies power. This one needs none from the
-     * system (inputPowerRequirement 0), so macOS leaves it on in sleep. restart() deals
+     * system (inputPowerRequirement 0), so macOS leaves it on in sleep. system_wake() deals
      * with a sleep that took the power anyway. */
     (void)power::join(provider, true);
     (void)kpi_IOService_changePowerStateTo(provider, 1u);
@@ -1370,20 +1370,6 @@ bool present(uint8_t address) noexcept {
     for (const auto &p : g->pipes)
         if (p.pipe && !p.gone && p.target.address == address) return true;
     return false;
-}
-
-/* Every drive can be brought back after a loss of power. If not, the sleep has to leave the power on. */
-bool drives_survive() noexcept {
-    platform::ScopedIoLock held(g->lock);
-    for (const auto &p : g->pipes) {
-        const uint8_t address = p.target.address;
-        if (!p.pipe || p.gone || !address) continue;
-        const auto *d = g->memory.find(address);
-        if (d && (!d->storage || g->memory.sure(address))) continue;
-        trace("usb: a device needs its power in sleep", address, d ? d->foreign << 1 | !d->serial : 0xffu);
-        return false;
-    }
-    return true;
 }
 
 /* One control request, start to end, while nothing else runs. The caller holds lock and has the channel. */
@@ -1484,11 +1470,9 @@ void give_up(Pipe &p) noexcept {
  * address any more. Give each the address and settings from before, so that macOS goes on with it, see restore.hpp.
  * What does not come back looks unplugged to macOS. */
 void restart() noexcept {
-    power::Doing step(power::usb);
     const uint64_t begin = now_usec();
     uint32_t status = 0u, state = 0u, back = 0u, lost = 0u;
     (void)mbox::set_usb_power(true, status, state);
-    power::note(0x21u);
     bool ready;
     {
         platform::ScopedIoLock held(g->lock);
@@ -1498,7 +1482,6 @@ void restart() noexcept {
         }
         /* No transfer runs during a reset, and the handler is off: no spin lock. */
         ready = g->host.reset();
-        power::note(0x22u);
         for (auto &owner : g->owner) owner = nullptr;
         for (auto &d : g->memory)
             if (d.address && !present(d.address)) g->memory.detach(d.address);
@@ -1522,7 +1505,6 @@ void restart() noexcept {
             kpi_IOSleep(10u);
             whole = restorer.run();
         }
-        power::note(0x24u);
         for (auto &p : g->pipes) {
             if (!p.pipe || p.gone) continue;
             const bool good = whole && restorer.back(p.target.address);
@@ -1533,20 +1515,9 @@ void restart() noexcept {
         if (!whole) __atomic_store_n(&g->replug, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g->port_changed, 0u, __ATOMIC_RELEASE);
     }
-    power::note(0x23u);
     kick();
     klog("[pectin:usb] wake: DWC2 %s in %llu ms, %u devices restored, %u lost\n", ready ? "back" : "NOT back",
          static_cast<unsigned long long>((now_usec() - begin) / 1000u), back, lost);
-}
-
-/* The first message of a sleep and the first after it, before macOS turns off or on a device. */
-IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
-    const auto event = power::event(type, argument);
-    if (event == power::Event::falls_asleep) suspend::can_resume(suspend::usb, drives_survive());
-    if (event != power::Event::wakes) return kIOReturnSuccess;
-    if (!power::lost_power() && g->host.enabled()) klog("[pectin:usb] wake: devices kept\n");
-    else restart();
-    return kIOReturnSuccess;
 }
 
 /* Returns the step that failed, or 0. */
@@ -1571,7 +1542,8 @@ uint32_t bring_up() noexcept {
     auto *provider = make_provider();
     if (!provider) return 9u;
     if (!start_controller(provider)) return 10u;
-    return kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ? 0u : 11u;
+    __atomic_store_n(&g->running, true, __ATOMIC_RELEASE);
+    return 0u;
 }
 
 /* The keyboard behind this controller cannot end a sleep of the board, and RP1's USB controllers would
@@ -1591,7 +1563,28 @@ void start(void *) noexcept {
     trace("usb: started", failed, g->bounce_dma);
 }
 
+bool running() noexcept { return g && __atomic_load_n(&g->running, __ATOMIC_ACQUIRE); }
+
 } // namespace
+
+/* A drive can only come back after a loss of power if it can be told from another one. */
+bool drives_survive() noexcept {
+    if (!running()) return true;
+    platform::ScopedIoLock held(g->lock);
+    for (const auto &p : g->pipes) {
+        const uint8_t address = p.target.address;
+        if (!p.pipe || p.gone || !address) continue;
+        const auto *d = g->memory.find(address);
+        if (d && (!d->storage || g->memory.sure(address))) continue;
+        trace("usb: a device needs its power in sleep", address, d ? d->foreign << 1 | !d->serial : 0xffu);
+        return false;
+    }
+    return true;
+}
+
+void system_wake() noexcept {
+    if (running()) restart();
+}
 
 void init() noexcept {
     if (g || !uconsole::present()) return;

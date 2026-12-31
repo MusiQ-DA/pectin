@@ -109,30 +109,23 @@ void compose_thread(void *) {
     }
 }
 
-bool g_panel_off = false;   // only panel_setPowerState(), which macOS calls once at a time
-
-/* The board may lose power in its sleep, and with it all that the HVS, the MOP and the panel were told.
- * macOS calls this when it turns the display off before a sleep and on after it, and also at the start,
- * when compose_thread() is already at work. */
-unsigned long panel_setPowerState(void *, unsigned long state, IOService *) noexcept {
+/* A deep sleep takes the power, and with it all that the HVS, the MOP and the panel were told. */
+void panel_sleep() noexcept {
     auto &d = g_primary;
     auto &c = g_composer;
-    if (state ? !g_panel_off : g_panel_off || !power::sleeping()) return 0;   /* kIOPMAckImplied */
-    power::Doing step(power::panel);
     if (c.active) {
         platform::ScopedIoLock held(d.fb_lock);
-        if (!state) {
-            c.asleep = true;
-            kpi_thread_wakeup_prim(&c.requests, false, kThreadAwakened);
-            kpi_thread_wakeup_prim(&c.resting, false, kThreadAwakened);
-            while (!c.parked) (void)kpi_IOLockSleep(d.fb_lock, &c.parked, kThreadUnint);
-        }
+        c.asleep = true;
+        kpi_thread_wakeup_prim(&c.requests, false, kThreadAwakened);
+        kpi_thread_wakeup_prim(&c.resting, false, kThreadAwakened);
+        while (!c.parked) (void)kpi_IOLockSleep(d.fb_lock, &c.parked, kThreadUnint);
     }
-    if (!state) {
-        uconsole_display::sleep();
-        g_panel_off = true;
-        return 0;
-    }
+    uconsole_display::sleep();
+}
+
+void panel_wake() noexcept {
+    auto &d = g_primary;
+    auto &c = g_composer;
     uint32_t version = 0u;
     const bool composes = !c.active || g_writeback.start(version);
     const bool lit = uconsole_display::wake();
@@ -145,9 +138,7 @@ unsigned long panel_setPowerState(void *, unsigned long state, IOService *) noex
         c.asleep = false;
         kpi_IOLockWakeup(d.fb_lock, &c.asleep, false);
     }
-    g_panel_off = !(composes && lit);
     brightness::panel_woke();
-    return 0;
 }
 
 /* Composes one frame before the panel starts and looks at the result. macOS has to learn the shape

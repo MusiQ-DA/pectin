@@ -10,7 +10,7 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefin
 "$work/platform"
 # Discard the unused IOKit publishing path when testing the name formatter.
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Wl,-dead_strip \
-    -I"$root/platform/bcm2712" -I"$root/drivers/display" -I"$root/drivers/power" -I"$root/kernel/runtime" -I"$1" \
+    -I"$root/platform/bcm2712" -I"$root/drivers/display" -I"$root/kernel/runtime" -I"$1" \
     "$here/product_name_test.cpp" -o "$work/product-name"
 "$work/product-name"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \

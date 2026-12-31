@@ -29,7 +29,6 @@
 #include "cache.hpp"
 #include "power_plane.hpp"
 #include "queue.hpp"
-#include "suspend_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 
 namespace pectin::sdhci {
@@ -206,8 +205,7 @@ struct Controller {
 
     card::Functions functions;   /* the card's extension registers, while it queues */
     card::Cache cache;           /* on only while it queues */
-    bool power_managed;          /* macOS tells this driver before the board sleeps, powers off or restarts */
-    bool asleep;                 /* the card has no power: requests wait, under lock */
+    bool shutdown_notified;      /* macOS tells this driver before it powers off or restarts */
     cq::Event queue_events;      /* from the interrupt handler, under irq_lock */
     uint32_t queue_errors;       /* that the card reported to it, also under irq_lock */
     bool queue_listening;        /* interrupts belong to the queue, under irq_lock */
@@ -215,20 +213,6 @@ struct Controller {
 };
 
 Controller g_ctl{};
-
-/* Everything that sends commands owns the card for that time. Nobody can while the board sleeps. */
-void own_card() noexcept {
-    kpi_IOLockLock(g_ctl.lock);
-    while (g_ctl.asleep) (void)kpi_IOLockSleep(g_ctl.lock, &g_ctl.asleep, kThreadUnint);
-}
-void disown_card() noexcept { kpi_IOLockUnlock(g_ctl.lock); }
-
-struct CardOwner final {
-    CardOwner() noexcept { own_card(); }
-    CardOwner(const CardOwner &) = delete;
-    CardOwner &operator=(const CardOwner &) = delete;
-    ~CardOwner() { disown_card(); }
-};
 CustomMetaClass g_meta{};
 CustomMetaClass g_sdxc_meta{};
 CustomMetaClass g_slot_meta{};
@@ -1401,8 +1385,8 @@ struct QueuePort {
         (void)kpi_IOLockSleepDeadline(guard, &changed, deadline(until), kThreadUnint);
     }
     void wake() noexcept { kpi_IOLockWakeup(guard, &changed, false); }
-    static void own() noexcept { own_card(); }
-    static void disown() noexcept { disown_card(); }
+    static void own() noexcept { kpi_IOLockLock(g_ctl.lock); }
+    static void disown() noexcept { kpi_IOLockUnlock(g_ctl.lock); }
 
     static void kick() noexcept {
         IrqLock guard;
@@ -1590,7 +1574,7 @@ bool bounced_transfer(uint32_t generation, uint64_t lba, uint32_t blocks, bool w
         if (!write) cpu_cache_clean_inv(port.bounce_va, bytes);
         return r.ok;
     }
-    CardOwner owner;
+    platform::ScopedIoLock owner(g_ctl.lock);
     return move_locked(generation, r.buffer, r.va, lba, 0u, blocks, write).complete;
 }
 
@@ -1659,10 +1643,9 @@ bool setup_queue_memory() noexcept {
     constexpr uint32_t pages = 1u + queue::slots / tables_per_page;
     auto *tables = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, pages * kHostPageSize, kHostPageSize);
     auto *bounce = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kDmaBufBytes, kHostPageSize);
-    port.guard = port.guard ? port.guard : kpi_IOLockAlloc();
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(tables);
     port.bounce = reinterpret_cast<IOMemoryDescriptor *>(bounce);
-    bool ok = tables && bounce && port.guard &&
+    bool ok = tables && bounce &&
               kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess &&
               kpi_IOGeneralMemoryDescriptor_prepare(port.bounce, kIODirectionInOut) == kIOReturnSuccess;
     if (ok) {
@@ -1712,58 +1695,11 @@ bool retire_card_locked() noexcept {
 
 void sdxc_systemWillShutdown(void *self, uint32_t specifier) noexcept {
     if (power::stopping(specifier) && g_ctl.lock) {
-        CardOwner owner;
+        platform::ScopedIoLock owner(g_ctl.lock);
         if (g_ctl.cache.on)
             klog("[pectin:sd] shutdown: card cache %s\n", retire_card_locked() ? "saved" : "NOT saved");
     }
     kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
-}
-
-/* A card that is set up later starts from nothing anyway, so an empty slot can lose its power too. */
-void sleep_locked() noexcept {
-    const bool lost = g_ctl.cache.unsaved || g_ctl.cache.lost;
-    if (!__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE)) return suspend::can_resume(suspend::sd_card, !lost);
-    CardPort port;
-    const bool saved = card::sleep(g_queue, port, g_ctl.functions, g_ctl.cache);
-    suspend::can_resume(suspend::sd_card, saved);
-    if (!saved) {
-        klog("[pectin:sd] sleep: card cache NOT saved\n");
-        return;
-    }
-    if (g_queue.queueing()) QueuePort::abandon();
-    power_off_slot_locked();
-    g_ctl.asleep = true;
-}
-
-void wake_locked() noexcept {
-    if (!g_ctl.asleep) return;
-    const uint64_t begin = now_usec();
-    /* The controller forgot how it learns of a card. Without one it sends no command. */
-    if (power::lost_power()) (void)detect_card();
-    const bool back = restart_card_locked();
-    CardPort port;
-    card::wake(g_queue, port, g_ctl.functions.performance, g_ctl.cache, back);
-    g_ctl.asleep = false;
-    kpi_IOLockWakeup(g_ctl.lock, &g_ctl.asleep, false);
-    klog("[pectin:sd] wake: card %s in %llu ms\n", back ? "back" : "NOT back",
-         static_cast<unsigned long long>((now_usec() - begin) / 1000ULL));
-}
-
-/* macOS turns off what uses the disk first and turns it on last. A sleep may take the power from the
- * whole board, so the card always starts anew, which also ends the current it draws meanwhile. */
-unsigned long sdxc_setPowerState(void *, unsigned long state, IOService *) noexcept {
-    if (g_ctl.lock) {
-        power::Doing step(power::sd_card);
-        platform::ScopedIoLock guard(g_ctl.lock);
-        if (state) wake_locked();
-        else if (!g_ctl.asleep && power::sleeping()) sleep_locked();
-    }
-    return 0;   /* kIOPMAckImplied */
-}
-
-void join_power() noexcept {
-    if (!g_ctl.lock || !g_ctl.sdxc_ctrl || g_ctl.power_managed) return;
-    g_ctl.power_managed = power::join(g_ctl.sdxc_ctrl);
 }
 
 /* Let the card work on several requests at once, if it can and may. */
@@ -1771,11 +1707,11 @@ void start_queue() noexcept {
     if (!g_ctl.lock || !g_ctl.irq_enabled || !g_ctl.sdxc_ctrl ||
         !card::may_queue(bootdev::sd_queueing(), card::Identity(g_ctl.cid))) return;
     /* Without this, a shutdown could lose what is in the cache. */
-    if (!g_ctl.power_managed) {
+    if (!g_ctl.shutdown_notified && !(g_ctl.shutdown_notified = power::join(g_ctl.sdxc_ctrl))) {
         klog("[pectin:sd] not in the power plane: no command queue\n");
         return;
     }
-    CardOwner owner;
+    platform::ScopedIoLock owner(g_ctl.lock);
     /* SCR bit 34: the card has CMD48 and CMD49. */
     if (g_queue.queueing() || g_ctl.queue_failed || !g_ctl.use_adma2 || !g_ctl.sdhc || !g_ctl.has_scr ||
         !(g_ctl.scr[3] & 4u) || !card_ready(__atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE)) ||
@@ -1808,16 +1744,16 @@ void dtor_noop(void *) noexcept {}
 IOReturn blk_doEjectMedia(void *self) noexcept {
     if (g_ctl.is_root_card) return kIOReturnUnsupported;
     if (!g_ctl.lock) return kIOReturnOffline;
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     const bool active = is_active_instance(self);
     if (active) {
         if (!retire_card_locked()) {
-            disown_card();
+            kpi_IOLockUnlock(g_ctl.lock);
             return kIOReturnIOError;
         }
         __atomic_store_n(&g_ctl.ejected, true, __ATOMIC_RELEASE);
     }
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
     if (active) {
         update_slot_card_properties(false);
         klog("[pectin:sd] Ejected SD card -> slot powered off (safe to remove)\n");
@@ -1848,7 +1784,7 @@ IOReturn blk_doSynchronizeCache(void *self) noexcept {
         return kIOReturnNotReady;
     }
     if (!cached) return kIOReturnSuccess;
-    CardOwner owner;
+    platform::ScopedIoLock owner(g_ctl.lock);
     return is_active_instance(self) && save_cache_locked() ? kIOReturnSuccess : kIOReturnIOError;
 }
 IOReturn blk_doSynchronize(void *self, uint64_t, uint64_t, uint32_t) noexcept {
@@ -1949,13 +1885,13 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     const uint32_t generation = __atomic_load_n(instance_gen_ref(self), __ATOMIC_ACQUIRE);
     for (;;) {
         const bool queueing = g_queue.queueing();
-        if (!queueing) own_card();
+        if (!queueing) kpi_IOLockLock(g_ctl.lock);
         IOReturn refused = kIOReturnSuccess;
         if (!card_ready(generation)) refused = kIOReturnOffline;
         else if (block >= g_ctl.block_count || count > g_ctl.block_count - block) refused = kIOReturnBadArgument;
         const bool locked_write = refused == kIOReturnSuccess && write && g_ctl.read_only;
         if (refused != kIOReturnSuccess || locked_write) {
-            if (!queueing) disown_card();
+            if (!queueing) kpi_IOLockUnlock(g_ctl.lock);
             if (locked_write) complete_storage(completion, kIOReturnLockedWrite, 0u);
             return refused;
         }
@@ -1963,7 +1899,7 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
             if (queue_request(generation, buffer, block, count, write, completion)) return kIOReturnSuccess;
         } else if (g_queue.queueing()) {
             /* It was turned on while this thread waited for the card. */
-            disown_card();
+            kpi_IOLockUnlock(g_ctl.lock);
         } else {
             break;
         }
@@ -1981,7 +1917,7 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
     const uintptr_t buf_va = buf_map ? kpi_IOMemoryMap_getVirtualAddress(buf_map) : 0u;
     const auto result = move_locked(generation, buffer, buf_va, block, 0u, count, write);
     if (buf_map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf_map));
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
     complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
     return kIOReturnSuccess;
 }
@@ -2148,7 +2084,6 @@ static void ensure_reader_nodes() noexcept {
     set_vslot(g_sdxc_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_sdxc_vptr, kpi::kSlotGetMetaClass, sdxc_getMetaClass);
     set_vslot(g_sdxc_vptr, kpi::kSlotSystemWillShutdown, sdxc_systemWillShutdown);
-    set_vslot(g_sdxc_vptr, kpi::kSlotSetPowerState, sdxc_setPowerState);
     set_vslot(g_slot_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_slot_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_slot_vptr, kpi::kSlotGetMetaClass, slot_getMetaClass);
@@ -2283,14 +2218,14 @@ void update_slot_card_properties(bool present) noexcept {
     uint8_t speed_class = 0u;
     uint64_t cap_bytes = 0ULL;
 
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     for (uint32_t i = 0; i < 4u; ++i) cid[i] = g_ctl.cid[i];
     for (uint32_t i = 0; i < 8u; ++i) scr[i] = g_ctl.scr[i];
     has_scr = g_ctl.has_scr;
     sdhc = g_ctl.sdhc;
     speed_class = g_ctl.speed_class;
     cap_bytes = g_ctl.capacity_bytes;
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
 
     /* SD CID bit layout in SDHCI RESP[119:0] (= CID[127:8]):
      *   MID = RESP[119:112] = cid[3][23:16]
@@ -2407,7 +2342,7 @@ static void hotplug_monitor_thread(void *) {
             bool init_ok = false;
             for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
                 if (!card_physically_present_fast()) break;
-                own_card();
+                kpi_IOLockLock(g_ctl.lock);
                 g_ctl.is_root_card = false;
                 __atomic_store_n(&g_ctl.ejected, false, __ATOMIC_RELEASE);
                 init_ok = init_card_locked(true);
@@ -2416,7 +2351,7 @@ static void hotplug_monitor_thread(void *) {
                 } else {
                     __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
                 }
-                disown_card();
+                kpi_IOLockUnlock(g_ctl.lock);
                 if (init_ok) break;
                 if (attempt == 0u && card_physically_present_fast()) {
                     klog("[pectin:sd] Hot-plug: retrying card init after 300 ms settle...\n");
@@ -2473,7 +2408,8 @@ bool register_service() noexcept {
     }
 
     g_ctl.lock = kpi_IOLockAlloc();
-    if (!g_ctl.lock || !setup_dma_buffers()) {
+    g_queue_port.guard = kpi_IOLockAlloc();   // for a card that doesn't queue as well
+    if (!g_ctl.lock || !g_queue_port.guard || !setup_dma_buffers()) {
         klog("[pectin:sd] failed to allocate lock/DMA buffers\n");
         return false;
     }
@@ -2493,11 +2429,11 @@ bool register_service() noexcept {
     g_ctl.hw_ready = true;
     ensure_reader_nodes();
 
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     const bool ok = init_card_locked(false);
     if (!ok) {
         power_off_slot_locked();
-        disown_card();
+        kpi_IOLockUnlock(g_ctl.lock);
         return false;
     }
     __atomic_store_n(&g_ctl.online, true, __ATOMIC_RELEASE);
@@ -2513,7 +2449,7 @@ bool register_service() noexcept {
     if (requested) klog("[pectin:sd] partition header repair %s\n",
                         result == card::Repair::Written ? "written" :
                         result == card::Repair::Failed ? "write failed" : "refused");
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
 
     /* Only the startup disk is published before IOFindBSDRoot (boot_device.hpp): the card holding
      * the partition recorded on the boot partition, or without a record an APFS card when the
@@ -2602,10 +2538,10 @@ static bool publish_block_device() noexcept {
         return false;
     }
 
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     __atomic_store_n(&g_ctl.active_svc, obj, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ctl.active_gen, new_gen, __ATOMIC_RELEASE);
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
 
     kpi_IOService_start(svc, parent);
     kpi_IOService_registerService(svc, 0u);
@@ -2619,7 +2555,7 @@ static bool publish_block_device() noexcept {
 
 static void unpublish_block_device(const char *reason) noexcept {
     void *old = nullptr;
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ctl.ejected, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ctl.active_gen, 0u, __ATOMIC_RELEASE);
@@ -2638,7 +2574,7 @@ static void unpublish_block_device(const char *reason) noexcept {
     g_ctl.speed_class = 0u;
     for (uint32_t i = 0; i < 4u; ++i) g_ctl.cid[i] = 0u;
     for (uint32_t i = 0; i < 8u; ++i) g_ctl.scr[i] = 0u;
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
 
     update_slot_card_properties(false);
     if (old) {
@@ -2656,7 +2592,6 @@ void root_device_resolved() noexcept {
     }
 
     setup_sdhci_irq();
-    join_power();
     start_queue();
     int hp = 1;
     kpi_PE_parse_boot_argn("pectin_sdhci_hotplug", &hp, sizeof(hp));
@@ -2669,6 +2604,51 @@ void root_device_resolved() noexcept {
     if (!__atomic_exchange_n(&g_ctl.monitor_started, true, __ATOMIC_ACQ_REL)) {
         kpi_IOCreateThread(hotplug_monitor_thread, nullptr);
     }
+}
+
+// The card loses power while the machine sleeps. Running tasks finish and the
+// cache is saved. Requests wait in the queue or for the lock.
+void system_sleep() noexcept {
+    if (!g_ctl.hw_ready) return;
+    kpi_IOLockLock(g_ctl.lock);
+    CardPort port;
+    if (g_queue.pause() && !card::power_down(port, g_ctl.functions, g_ctl.cache)) {
+        g_queue.fail();
+        g_queue.recover();
+    }
+    power_off_slot_locked();
+}
+
+void system_wake() noexcept {
+    if (!g_ctl.hw_ready) return;
+    // The controller forgot how it learns of a card. Without one it sends no command.
+    (void)detect_card();
+    const bool back = is_online() && restart_card_locked();
+    if (g_ctl.irq_enabled) {
+        // An empty slot has to report a new card as well.
+        g_ctl.mmio.wr32(kRegIntStsEn, 0xFFFFFFFFu);
+        g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    if (g_queue.queueing()) {
+        CardPort port;
+        if (!back) {
+            g_queue.close();
+        } else if (card::enter(port, g_ctl.functions.performance, g_ctl.cache)) {
+            (void)QueuePort::errors();   // from before
+            g_queue.resume();
+        } else {
+            g_queue.fail();
+            g_queue.recover();
+        }
+    }
+    kpi_IOLockUnlock(g_ctl.lock);
+    if (!g_ctl.irq_lock) return;
+    const bool irq = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(g_ctl.irq_lock);
+    g_ctl.cd_pending = true;
+    (void)kpi_thread_wakeup_prim(&g_ctl.cd_chan, false, kThreadAwakened);
+    kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+    kpi_ml_set_interrupts_enabled(irq);
 }
 
 bool is_online() noexcept { return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE); }
@@ -2684,7 +2664,7 @@ static bool live_card(uint32_t generation) noexcept {
 
 bool raw_disk_for_provider(const IORegistryEntry *provider, RawDiskRef &ref) noexcept {
     if (!provider || !g_ctl.lock) return false;
-    CardOwner owner;
+    platform::ScopedIoLock guard(g_ctl.lock);
     const auto generation = __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE);
     if (provider != __atomic_load_n(&g_ctl.active_svc, __ATOMIC_ACQUIRE) || !live_card(generation)) return false;
     ref = {0, generation, kBlockSize, g_ctl.block_count, 0, 0};
@@ -2705,9 +2685,9 @@ static bool raw_io(const RawDiskRef &ref, uint64_t lba, uint32_t n,
             return true;
         }).complete;
     }
-    own_card();
+    kpi_IOLockLock(g_ctl.lock);
     if (g_queue.queueing()) {
-        disown_card();
+        kpi_IOLockUnlock(g_ctl.lock);
         return raw_io(ref, lba, n, output, input);
     }
     // A full keystore slot can exceed the programmed-I/O buffer.
@@ -2718,7 +2698,7 @@ static bool raw_io(const RawDiskRef &ref, uint64_t lba, uint32_t n,
         if (output) mem_copy(static_cast<uint8_t *>(output) + chunk.offset, g_ctl.bounce, chunk.bytes);
         return true;
     }).complete;
-    disown_card();
+    kpi_IOLockUnlock(g_ctl.lock);
     return ok;
 }
 
@@ -2732,7 +2712,7 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *data
 
 bool raw_sync_cache(const RawDiskRef &ref) noexcept {
     if (!g_ctl.lock) return false;
-    CardOwner owner;
+    platform::ScopedIoLock guard(g_ctl.lock);
     if (!live_card(ref.attach_gen) || !save_cache_locked()) return false;
     /* A queueing card is done with everything that was reported as finished. */
     return g_queue.queueing() || wait_inhibit(0x02u, 1000u);

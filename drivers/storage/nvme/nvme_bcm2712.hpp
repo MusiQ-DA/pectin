@@ -16,9 +16,9 @@ namespace pectin::nvme {
 
 bool register_nvme() noexcept;
 bool is_online() noexcept;
-/* Whether the board may lose its power in the sleep that macOS is entering: there is no SSD, or it has saved
- * everything and is off. Ask once macOS has turned the devices off: before that it is false with an SSD. Takes no lock, so interrupts may be off. */
-bool may_lose_power() noexcept;
+bool behind_switch() noexcept; // which nobody sets up again after a deep sleep
+void system_sleep() noexcept; // keeps the driver's lock until system_wake()
+void system_wake(bool rp1) noexcept; // whether RP1 is back, which switches the drive's power
 void query_info(ControllerInfo &out) noexcept;
 bool read_temperature_millic(uint32_t *out_millic) noexcept;
 bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;

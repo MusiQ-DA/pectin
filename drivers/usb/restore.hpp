@@ -10,7 +10,7 @@
  *
  * Requests follow USB 2.0, chapters 9 and 11. No kernel dependencies, tested on the host. */
 
-#include "dwc2.hpp"
+#include "dwc2_uconsole.hpp"
 
 namespace pectin::usb_restore {
 

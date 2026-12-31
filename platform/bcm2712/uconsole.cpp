@@ -29,7 +29,6 @@ struct SavedPins {
 };
 
 struct State {
-    bool known;
     bool initialized = false;
     bool present = false;
     bool rails_enabled = false;
@@ -189,7 +188,10 @@ void enablePek() noexcept {
 
 bool present() noexcept { return g.present; }
 
-static bool identify() noexcept {
+bool init() noexcept {
+    if (g.initialized) return g.present;
+    g.initialized = true;
+
     int enabled = 1;
     if (kpi_PE_parse_boot_argn(kDisableBootArg, &enabled, sizeof enabled) && enabled == 0) {
         klog("[pectin:uconsole] disabled by %s=0\n", kDisableBootArg);
@@ -245,24 +247,18 @@ static bool identify() noexcept {
     return true;
 }
 
-bool init() noexcept {
-    if (g.initialized) return g.present;
-    g.initialized = true;
-    (void)identify();
-    __atomic_store_n(&g.known, true, __ATOMIC_RELEASE);
-    return g.present;
+void system_sleep() noexcept {
+    if (g.present) kpi_IOLockLock(g.lock);
 }
 
-bool known() noexcept { return __atomic_load_n(&g.known, __ATOMIC_ACQUIRE); }
-
-// A sleep may take the power from RP1 and with it the setup of the pins. The AXP228 keeps its own.
-void wake() noexcept {
+// EL2 has set up the interrupt's pin in its own way meanwhile, see kernel/shim/board.h.
+void system_wake() noexcept {
     if (!g.present) return;
-    platform::ScopedIoLock held(g.lock);
     configurePin(kSdaPin);
     configurePin(kSclPin);
     configurePin(kIrqPin);
     platform::dsb_sy();
+    kpi_IOLockUnlock(g.lock);
 }
 
 bool read_battery(BatterySnapshot &out) noexcept {

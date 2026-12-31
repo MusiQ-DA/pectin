@@ -6,7 +6,7 @@ constexpr unsigned usb0 = 31, usb1 = 36, usbLines = 4;
 // RP1 source of the Ethernet controller, and its vector on /arm-io/rp1-msi.
 constexpr unsigned eth = 6, ethVector = 6;
 // The same for RP1's DMA controller.
-constexpr unsigned dma = 40, dmaVector = 11;
+constexpr unsigned dma = 40, dmaVector = 16;
 // PCIe1's first MIP1 vector. MIP1 hands vectors 8 to 15 to GIC SPIs 255 to 262
 // (msi-ranges base 247 plus brcm,msi-offset 8), and the MSI data is the vector.
 constexpr unsigned nvmeVector = 8, nvmeIntid = 32 + 247 + nvmeVector;
@@ -17,6 +17,13 @@ bool prepare(uint64_t base);
 bool enabled();
 bool route(unsigned line, unsigned vector, Trigger trigger, unsigned lines = 1);
 void acknowledge(unsigned line);
+
+// RP1's interrupt routes, which a sleep of the board clears. Both run with
+// interrupts off, and restore() once PCIe2 is up again.
+struct Routes;
+Routes *allocate_routes();
+void save(Routes &routes);
+void restore(const Routes &routes);
 
 // The PCIe inbound window and every MSI-X entry use the same MIP0 address.
 // PCIe1 sends the same address to MIP1 through its own window.
@@ -58,7 +65,27 @@ constexpr uint32_t enable = 1, iack = 1u << 2, iackEnable = 1u << 3;
 namespace mip0 {
 constexpr unsigned hostConfig = 0x20, hostMask = 0x40, vpuMask = 0x60;
 constexpr unsigned bankStride = 0x10, bankWidth = 32;
+// Registers of both banks in the order in which a sleep restores them.
+constexpr unsigned kept[] = {hostConfig, vpuMask, hostMask};
 } // namespace mip0
+
+// The table entries and sources of all lines, as program() left them.
+template <class IO> void read_routes(IO &table, IO &bridge, unsigned entries, uint32_t *to) {
+    for (unsigned i = 0; i < entries; ++i) {
+        for (unsigned word = 0; word < 4; ++word) *to++ = table.rd32(msix::stride * i + 4 * word);
+        *to++ = bridge.rd32(apbs::config(i)) & (apbs::enable | apbs::iackEnable);
+    }
+}
+
+// A level source that is still active signals again once it is acknowledged.
+template <class IO> void write_routes(IO &table, IO &bridge, unsigned entries, const uint32_t *from) {
+    for (unsigned i = 0; i < entries; ++i, from += 5) {
+        table.wr32(msix::control(i), msix::masked);
+        for (unsigned word = 0; word < 4; ++word) table.wr32(msix::stride * i + 4 * word, from[word]);
+        bridge.wr32(apbs::config(i), from[4]);
+        if (from[4] & apbs::iackEnable) bridge.wr32(apbs::set + apbs::config(i), apbs::iack);
+    }
+}
 
 // Each controller shares one GIC vector across its event rings. Enable
 // RP1 sources only after every MSI-X entry has accepted the new route.

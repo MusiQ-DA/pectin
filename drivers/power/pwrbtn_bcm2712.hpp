@@ -263,7 +263,11 @@ struct PressStats {
  * PectinPi5PowerButton (IOHIDEventService) under IOResources and starts sampling PWR_GPIO.
  * Returns false (and leaves the hardware untouched) when disabled or when the line is not an input. */
 bool start() noexcept;
+
 /* After start(): the button can end a sleep of the board. */
 bool ends_sleep() noexcept;
+
+/* After a deep sleep, which the button ends. */
+void system_wake() noexcept;
 
 }  // namespace pectin::pwrbtn

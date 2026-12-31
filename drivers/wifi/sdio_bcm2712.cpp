@@ -1,5 +1,4 @@
 #include "sdio_bcm2712.hpp"
-#include "gio_pins.hpp"
 
 namespace pectin::sdio {
 namespace {
@@ -11,7 +10,6 @@ constexpr uint32_t kWlOn = 1u << 28;
 constexpr uint32_t kPresentState = 0x24;
 constexpr uint32_t kDat0High = 1u << 20;
 constexpr uint32_t kClock = 0x2c;
-constexpr uint32_t kCardClock = 1u << 2;
 constexpr uint32_t kHostControl2 = 0x3e;
 constexpr uint16_t kSignaling1v8 = 1u << 3;
 constexpr uint32_t kIdentificationHz = 400000u;
@@ -60,13 +58,6 @@ uint32_t replace_bits(const MmioRegion &region, uint32_t offset, uint32_t mask,
     return original & mask;
 }
 
-// Every change of the radio's pins and of their GPIO bank goes through here. The bank has no set or clear
-// registers, and Bluetooth changes its own enable line (GPIO 29) in the same ones.
-uint32_t set_pins(const MmioRegion &bank, uint32_t offset, uint32_t mask, uint32_t value) noexcept {
-    GioPins held;
-    return replace_bits(bank, offset, mask, value);
-}
-
 }  // namespace
 
 Bcm2712Host::~Bcm2712Host() {
@@ -83,17 +74,17 @@ Bcm2712Host::~Bcm2712Host() {
         // WLAN can be running after a failed firmware transaction. Drop its enable
         // before restoring the boot pin state. Bluetooth has yet to start.
         if (firmware_probe_) {
-            (void)set_pins(gpio_, 0x04, kWlOn, 0);
+            replace_bits(gpio_, 0x04, kWlOn, 0);
             kpi_IOSleep(50);
         }
-        (void)set_pins(gpio_, 0x04, kWlOn, original_wl_data_);
-        (void)set_pins(gpio_, 0x08, kWlOn, original_wl_dir_);
-        (void)set_pins(gpio_, 0x00, kWlOn, original_wl_oden_);
+        replace_bits(gpio_, 0x04, kWlOn, original_wl_data_);
+        replace_bits(gpio_, 0x08, kWlOn, original_wl_dir_);
+        replace_bits(gpio_, 0x00, kWlOn, original_wl_oden_);
         for (unsigned i = 0; i < 2; ++i) {
             const auto &mux = kMux[is_d0_][i];
-            (void)set_pins(pins_, mux.offset, mux.mask, original_mux_[i]);
+            replace_bits(pins_, mux.offset, mux.mask, original_mux_[i]);
             const auto &pull = kPull[is_d0_][i];
-            if (pull.mask) (void)set_pins(pins_, pull.offset, pull.mask, original_pull_[i]);
+            if (pull.mask) replace_bits(pins_, pull.offset, pull.mask, original_pull_[i]);
         }
     }
 }
@@ -106,29 +97,17 @@ void Bcm2712Host::stop_controller() noexcept {
     if (!reset(1u)) klog("[pectin:wifi] SDHCI reset failed during cleanup\n");
 }
 
-bool Bcm2712Host::restart() noexcept {
+void Bcm2712Host::turn_off() noexcept {
     stop_controller();
-    (void)set_pins(gpio_, 0x04, kWlOn, 0);
-    connect_pins(); // A sleep without power resets them.
+    replace_bits(gpio_, 0x04, kWlOn, 0);
+}
+
+bool Bcm2712Host::restart() noexcept {
+    turn_off();
     kpi_IOSleep(50);
-    (void)set_pins(gpio_, 0x04, kWlOn, kWlOn);
+    replace_bits(gpio_, 0x04, kWlOn, kWlOn);
     deadline_us_ = now_usec() + kProbeTimeoutUs;
     return bring_up();
-}
-
-void Bcm2712Host::connect_pins() noexcept {
-    for (unsigned i = 0; i < 2; ++i) {
-        const auto &mux = kMux[is_d0_][i];
-        (void)set_pins(pins_, mux.offset, mux.mask, mux.value);
-        const auto &pull = kPull[is_d0_][i];
-        if (pull.mask) (void)set_pins(pins_, pull.offset, pull.mask, pull.value);
-    }
-    (void)set_pins(gpio_, 0x00, kWlOn, 0);
-    (void)set_pins(gpio_, 0x08, kWlOn, 0);
-}
-
-bool Bcm2712Host::lost_power() const noexcept {
-    return !(host_.rd32(kClock) & kCardClock);
 }
 
 void Bcm2712Host::begin_firmware_probe() noexcept {
@@ -168,7 +147,7 @@ bool Bcm2712Host::clock(uint32_t hz) noexcept {
     const auto start = now_usec();
     while (now_usec() - start < kCommandTimeoutUs) {
         if (host_.rd32(kClock) & 2u) {
-            host_.wr32(kClock, settings | kCardClock);
+            host_.wr32(kClock, settings | 4u);
             return true;
         }
         udelay(2);
@@ -371,14 +350,13 @@ bool Bcm2712Host::initialize(bool is_d0) noexcept {
 
     for (unsigned i = 0; i < 2; ++i) {
         const auto &mux = kMux[is_d0_][i];
-        original_mux_[i] = pins_.rd32(mux.offset) & mux.mask;
+        original_mux_[i] = replace_bits(pins_, mux.offset, mux.mask, mux.value);
         const auto &pull = kPull[is_d0_][i];
-        if (pull.mask) original_pull_[i] = pins_.rd32(pull.offset) & pull.mask;
+        if (pull.mask) original_pull_[i] = replace_bits(pins_, pull.offset, pull.mask, pull.value);
     }
-    original_wl_oden_ = gpio_.rd32(0x00) & kWlOn;
-    original_wl_dir_ = gpio_.rd32(0x08) & kWlOn;
-    original_wl_data_ = set_pins(gpio_, 0x04, kWlOn, kWlOn);
-    connect_pins();
+    original_wl_oden_ = replace_bits(gpio_, 0x00, kWlOn, 0);
+    original_wl_data_ = replace_bits(gpio_, 0x04, kWlOn, kWlOn);
+    original_wl_dir_ = replace_bits(gpio_, 0x08, kWlOn, 0);
     pins_configured_ = true;
     return bring_up();
 }

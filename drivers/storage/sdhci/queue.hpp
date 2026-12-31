@@ -130,19 +130,6 @@ class Queue {
         fault = held = false;
     }
 
-    void empty(bool usable) {
-        List rest;
-        {
-            Lock lock(port);
-            drain(rest);
-        }
-        while (auto *r = rest.pop()) {
-            const bool ok = usable && port.retry(*r);
-            Lock lock(port);
-            finish(*r, ok);
-        }
-    }
-
     bool step(bool completing) {
         Request *r = nullptr;
         bool broken;
@@ -228,9 +215,8 @@ public:
 
     // Wait for the running tasks and keep the others back, so that the owner
     // can send commands until resume(). False when the card doesn't queue, or
-    // no longer. Only the owner turns the queue on, and the port may have no lock before.
+    // no longer.
     bool pause() {
-        if (!queueing()) return false;
         {
             Lock lock(port);
             if (!on) return false;
@@ -281,21 +267,21 @@ public:
             if (!on || !fault) return;
             turn(false);
         }
-        empty(port.stop());
-    }
-
-    // The same when the card has no task and hasn't turned its queue on.
-    void leave() {
+        const bool usable = port.stop();
+        List rest;
         {
             Lock lock(port);
-            turn(false);
+            drain(rest);
         }
-        empty(port.leave(true));
+        while (auto *r = rest.pop()) {
+            const bool ok = usable && port.retry(*r);
+            Lock lock(port);
+            finish(*r, ok);
+        }
     }
 
     // The card is going away. Every request that isn't finished fails.
     void close() {
-        if (!queueing()) return;
         {
             Lock lock(port);
             if (!on) return;

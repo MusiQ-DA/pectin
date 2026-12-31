@@ -1,5 +1,3 @@
-#include "power_plane.hpp"
-#include "suspend_bcm2712.hpp"
 #include "rp1_audio_output.hpp"
 #include "rp1_audio.hpp"
 #include "ioaudio.hpp"
@@ -51,7 +49,7 @@ struct State {
     IOTimerEventSource *watchdog;
     uint32_t running, frame, last_frame, watched_frame;
     uint32_t fault;     // status bits of the DMA controller, or 1 for a stall
-    bool restart;
+    bool restart, ready;
     uint32_t volume, muted, applied;
 
     void *event;        // what the monitor thread sleeps on
@@ -140,7 +138,7 @@ uint32_t wait(bool jack, bool &moved) noexcept {
     if (jack) {
         auto &edges = header::board->events[uconsole::kHpDetPin];
         moved = edges.rising || edges.falling;
-        edges = {};
+        edges.clear();
     }
     const bool block = !reports && !moved &&
                        kpi_assert_wait_deadline(g->event, kThreadUnint, deadline + hour) == kThreadWaiting;
@@ -402,26 +400,6 @@ void start_output() noexcept {
     out::unmute(g->block);
 }
 
-/* The sleep may have taken the power. Sound that played on into it has lost its DMA, which the engine's
- * watchdog sees: it stops the engine, and the next client starts it again. */
-IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
-    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
-    power::Doing step(power::audio);
-    if (__atomic_load_n(&g->running, __ATOMIC_ACQUIRE)) g->fault = 1u;
-    const bool ready = start_clock_and_dma();
-    if (ready) start_output();
-    else g->fault = 1u;
-    if (jack_interrupts()) {
-        /* The pin's setup is gone, and the plug may have moved meanwhile. The monitor looks at it again. */
-        header::watch(uconsole::kHpDetPin, true);
-        header::EdgeGuard guard;
-        ++header::board->events[uconsole::kHpDetPin].rising;
-        (void)kpi_thread_wakeup_prim(g->event, false, kThreadAwakened);
-    }
-    klog("[pectin:audio] wake: %s\n", ready ? "ready" : "NOT ready");
-    return kIOReturnSuccess;
-}
-
 /* Returns the step that failed, or 0. */
 uint32_t bring_up() noexcept {
     const uint64_t base = rp1::base();
@@ -437,19 +415,40 @@ uint32_t bring_up() noexcept {
     start_output();
     (void)read_jack();
     if (!make()) return 6u;
-    return publish(g_classes, "PectinRP1Audio", "raspberrypi,rp1-audio-out") &&
-           kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ? 0u : 7u;
+    return publish(g_classes, "PectinRP1Audio", "raspberrypi,rp1-audio-out") ? 0u : 7u;
 }
 
 void start(void *) noexcept {
     const uint32_t failed = bring_up();
     trace("audio: ready", failed, g->clocks.rd32(clock::kPllInt));
-    /* Output that never started has nothing to bring back. */
-    if (failed != 7u) suspend::can_resume(suspend::audio);
-    if (!failed) monitor(nullptr);
+    if (failed) return;
+    __atomic_store_n(&g->ready, true, __ATOMIC_RELEASE);
+    monitor(nullptr);
 }
 
 } // namespace
+
+/* Sound that plays on into a deep sleep loses its DMA. The engine's watchdog sees that and stops the
+ * engine, and the next client starts it again. */
+void system_sleep() noexcept {
+    if (g && __atomic_load_n(&g->running, __ATOMIC_ACQUIRE)) (void)controller().stop(sleep_us);
+}
+
+void system_wake() noexcept {
+    if (!g || !__atomic_load_n(&g->ready, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g->running, __ATOMIC_ACQUIRE)) g->fault = 1u;
+    const bool ready = start_clock_and_dma();
+    if (ready) start_output();
+    else g->fault = 1u;
+    if (jack_interrupts()) {
+        /* The plug may have moved meanwhile. The monitor looks at it again. */
+        header::watch(uconsole::kHpDetPin, true);
+        header::EdgeGuard guard;
+        ++header::board->events[uconsole::kHpDetPin].rising;
+        (void)kpi_thread_wakeup_prim(g->event, false, kThreadAwakened);
+    }
+    if (!ready) klog("[pectin:audio] not ready after sleep\n");
+}
 
 void init() noexcept {
     if (g || !uconsole::present()) return;

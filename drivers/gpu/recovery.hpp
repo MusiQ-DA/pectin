@@ -7,37 +7,6 @@ namespace pectin::v3d {
 // the core or hub until the transition has completed.
 enum class Transition : uint32_t { Power = 0x400, Reset = 0 };
 
-/* Ends the GPU's traffic to memory, which may not be cut off by power_off().
- * A reset, or resume_memory(), lets the GPU go on. */
-inline constexpr uint32_t kMemoryStatus = 0x600, kMemoryControl = 0x604, kMemoryStop = 1u << 1;
-
-template<class Registers, class Delay>
-bool stop_memory(Registers &hub, Delay delay) noexcept {
-    constexpr uint32_t busy = 0x7f7f0008; /* writes and reads under way, configuration */
-    hub.wr32(kMemoryControl, kMemoryStop);
-    for (unsigned left = 100000; left; --left) {
-        if (!(hub.rd32(kMemoryStatus) & busy)) return true;
-        delay(1u);
-    }
-    return false;
-}
-
-template<class Registers>
-void resume_memory(Registers &hub) noexcept {
-    hub.wr32(kMemoryControl, hub.rd32(kMemoryControl) & ~kMemoryStop);
-}
-
-template<class Registers, class Delay>
-bool power_off(Registers &sms, Delay delay) noexcept {
-    constexpr uint32_t control = 0x400, off = 0xd;
-    sms.wr32(control, 1u << 30);
-    for (unsigned left = 100000; left; --left) {
-        if ((sms.rd32(control) & 15) == off) return true;
-        delay(1u);
-    }
-    return false;
-}
-
 template<class Registers, class Delay>
 bool transition(Registers &sms, Transition action, Delay delay) noexcept {
     const auto offset = static_cast<uint32_t>(action);

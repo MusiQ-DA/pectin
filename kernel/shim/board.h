@@ -1,11 +1,7 @@
-// What a suspend to RAM takes from the board besides the interrupt controller: the PCIe link to RP1,
-// RP1's bus address and interrupt messages, the pin functions, the firmware mailbox's interrupt and
-// the address translation of the display and the decoder. EL2 reads the registers before the suspend
-// and writes the same values back, so the kernel finds the board as the firmware and the drivers set
-// it up. RP1's own peripherals, and controllers with a state of their own, belong to their drivers.
-//
-// It also has what EL2 needs to look at the power key while macOS sleeps: the board's clock, which
-// wakes it every few seconds, and one pin of RP1.
+// What EL2 needs to look at the uConsole's power key while macOS is in a deep sleep: the board's clock,
+// which wakes it every few seconds, and one pin of RP1 behind PCIe. The kernel saves and restores the
+// board itself (platform/bcm2712/sleep.cpp). It has turned the link off before the sleep, and finds it
+// off again afterwards.
 //
 // The includer provides board_read(), board_write() and board_wait(microseconds).
 #pragma once
@@ -15,16 +11,11 @@ static uint32_t board_read(uint64_t address);
 static void board_write(uint64_t address, uint32_t value);
 static void board_wait(uint32_t microseconds);
 
-// Addresses from bcm2712-rpi-cm5l-cm5io.dtb. Offsets as in platform/bcm2712/pcie.hpp and nvme_bcm2712.cpp.
+// Addresses from bcm2712-rpi-cm5l-cm5io.dtb. Offsets and values as in platform/bcm2712/pcie_link.hpp.
 #define RC         0x1000120000ULL
 #define RESCAL     0x1000119500ULL
 #define SW_INIT    0x1001504318ULL
-#define MIP(i)     (0x1000130000ULL + 0x1000ULL * (i))
-#define PINCTRL    0x107d504100ULL /* PinWords registers on the D0 chip. C0 has more, which this does not keep. */
-#define GPIO_BANKS 0x107d508500ULL
 #define MAILBOX    0x107c013880ULL
-#define UNIT(i)    ((i) ? 0x1000005200ULL : 0x1000005100ULL)
-#define UNIT_CACHE 0x1000005b00ULL
 #define MESSAGE    0x06000fc0ULL /* for the firmware. vc_mailbox.cpp leaves it to EL2. */
 
 // PCIe settings in the order they go back. Status and link state are not among them.
@@ -44,31 +35,16 @@ static const uint16_t pcie_offsets[] = {
 };
 static const uint8_t bridge_offsets[] = {0x18, 0x20, 0x24, 0x28, 0x2c, 0x3c};  // bus numbers first
 static const uint8_t port_offsets[] = {0xb4, 0xc8, 0xbc, 0x04};             // low halves: the high ones are status
-static const uint8_t express_offsets[] = {0x08, 0x28, 0x10};                // likewise, the link control last
-static const uint8_t mip_offsets[] = {0x60, 0x70, 0x20, 0x30, 0x40, 0x50};
-static const uint8_t gpio_offsets[] = {0x00, 0x04, 0x08, 0x0c, 0x10, 0x18, 0x14};  // value before direction, mask last
-static const uint8_t pll_offsets[] = {0x00, 0x08, 0x0c, 0x10, 0x14};        // lock, multiplier, fraction, dividers
-static const uint8_t unit_offsets[] = {0x24, 0x14, 0x1c, 0x20, 0x04, 0x30};
 #define COUNT(a) (sizeof(a) / sizeof(a)[0])
 
-// The device tree gives the pin registers 0x20 bytes, but there is nothing at 0x1c: an access raises an SError. EL2 can't
-// take one, and the firmware refuses every request while it is pending.
-enum { EndpointBars = 6, MessageCount = 64, PinWords = 7 };
-typedef enum {
-    BoardDone, BoardCalibration, BoardSerdes, BoardMode, BoardLink, BoardEndpoint, BoardMessages, BoardTranslation
-} BoardStep;
+enum { EndpointBars = 6 };
+typedef enum { BoardDone, BoardCalibration, BoardSerdes, BoardMode, BoardLink, BoardEndpoint } BoardStep;
 
 typedef struct {
-    uint32_t linked;                                   // RP1 answered before the suspend
+    uint32_t linked;                                   // RP1 answered before the sleep
     uint32_t pcie[COUNT(pcie_offsets)], bridge[COUNT(bridge_offsets)], port[COUNT(port_offsets)];
     uint32_t command, bars[EndpointBars];
-    uint32_t express, express_control[COUNT(express_offsets)];
-    uint32_t msix, msix_control, entries;              // 0 entries: no messages
-    uint64_t table, sources, peripherals;              // RP1 as the cores see it
-    uint32_t clock[5];                                 // of its system PLL
-    uint32_t message[MessageCount][4], source[MessageCount];
-    uint32_t mip[2][COUNT(mip_offsets)], pins[PinWords], gpio[2][COUNT(gpio_offsets)], mailbox;
-    uint32_t cache, unit[2][COUNT(unit_offsets)], unit_control[2];
+    uint64_t peripherals;                              // RP1 as the cores see it
 } Board;
 
 enum {
@@ -76,12 +52,10 @@ enum {
     ConfigData = 0x8000, ConfigIndex = 0x9000, Buses = 0x18, DefaultBuses = 0x10100,
     LinkUp = 0x30, RootMode = 1 << 7, PerstReleased = 4, BusMaster = 4, SerdesOff = 1 << 27, ClockOverrides = 0x310002,
     BridgeResetBank = 0x18, BridgeResetBit = 1 << 12,  // reset 0x2c
-    Rp1 = 0x00011de4, ExpressId = 0x10, MsixId = 0x11, SourceTable = 0x108008,
-    SourceSet = 0x800, SourceBits = 1 | 1 << 3, MailboxConfig = 0x1c, CacheOn = 1, CacheFlush = 2, CacheBusy = 4,
+    Rp1 = 0x00011de4,
     // RP1's peripherals. The pins are those of the 40-pin header.
-    SystemPll = 0x20000, PinControl = 0xd0004, PinLevels = 0xe0008, PadControl = 0xf0004,
-    PinIsGpio = 5, PadInputPulledUp = 1 << 6 | 1 << 3 | 1 << 1, PadOutputOff = 1 << 7, HeaderPins = 28,
-    UnitFaults = 1 << 27 | 1 << 20 | 1 << 12, UnitClear = 1 << 2, UnitBusy = 1 << 7
+    PinControl = 0xd0004, PinLevels = 0xe0008, PadControl = 0xf0004,
+    PinIsGpio = 5, PadInputPulledUp = 1 << 6 | 1 << 3 | 1 << 1, PadOutputOff = 1 << 7, HeaderPins = 28
 };
 
 static inline int board_poll(uint64_t address, uint32_t mask, uint32_t value, uint32_t microseconds) {
@@ -96,76 +70,32 @@ static inline int board_poll(uint64_t address, uint32_t mask, uint32_t value, ui
 static inline uint32_t rp1_config(uint32_t offset) { return board_read(RC + ConfigData + offset); }
 static inline void set_rp1_config(uint32_t offset, uint32_t value) { board_write(RC + ConfigData + offset, value); }
 
-static inline void save_rp1(Board *b) {
+// Before the kernel turns the link off.
+static inline void save_board(Board *b) {
+    b->linked = 0;
+    if ((board_read(RC + PcieStatus) & LinkUp) != LinkUp) return;
+    for (unsigned i = 0; i < COUNT(pcie_offsets); ++i) b->pcie[i] = board_read(RC + pcie_offsets[i]);
+    for (unsigned i = 0; i < COUNT(bridge_offsets); ++i) b->bridge[i] = board_read(RC + bridge_offsets[i]);
+    for (unsigned i = 0; i < COUNT(port_offsets); ++i) b->port[i] = board_read(RC + port_offsets[i]) & 0xffff;
+
     // The firmware may leave the buses without numbers.
-    const uint32_t buses = board_read(RC + Buses), index = board_read(RC + ConfigIndex);
+    const uint32_t buses = b->bridge[0], index = board_read(RC + ConfigIndex);
     if (!buses) board_write(RC + Buses, DefaultBuses);
     board_write(RC + ConfigIndex, 1u << 20);
     b->linked = rp1_config(0) == Rp1;
-    b->entries = b->express = b->msix = 0;
-    if (b->linked) {
-        b->command = rp1_config(4) & 0xffff;
-        for (unsigned i = 0; i < EndpointBars; ++i) b->bars[i] = rp1_config(0x10 + 4 * i);
-        for (unsigned at = rp1_config(0x34) & 0xfc, n = 0; at >= 0x40 && n < 48; ++n) {
-            const uint32_t head = rp1_config(at);
-            if ((head & 0xff) == ExpressId) b->express = at;
-            if ((head & 0xff) == MsixId) b->msix = at;
-            at = head >> 8 & 0xfc;
-        }
-        for (unsigned i = 0; b->express && i < COUNT(express_offsets); ++i)
-            b->express_control[i] = rp1_config(b->express + express_offsets[i]) & 0xffff;
-        b->msix_control = b->msix ? rp1_config(b->msix) : 0;
-    }
+    b->command = rp1_config(4) & 0xffff;
+    for (unsigned i = 0; i < EndpointBars; ++i) b->bars[i] = rp1_config(0x10 + 4 * i);
     board_write(RC + ConfigIndex, index);
     if (!buses) board_write(RC + Buses, 0);
+
+    // Outbound window 0 leads to BAR1, the peripherals. rp1_msi.cpp checks that.
+    const uint32_t limits = board_read(RC + 0x4070);
+    const uint64_t window = (uint64_t)(board_read(RC + 0x4080) & 0xff) << 32 | (uint64_t)(limits >> 4 & 0xfff) << 20;
+    b->peripherals = window + (b->bars[1] & ~15u) - board_read(RC + 0x400c);
 }
 
-static inline void save_board(Board *b) {
-    b->linked = 0;
-    if ((board_read(RC + PcieStatus) & LinkUp) == LinkUp) {
-        for (unsigned i = 0; i < COUNT(pcie_offsets); ++i) b->pcie[i] = board_read(RC + pcie_offsets[i]);
-        for (unsigned i = 0; i < COUNT(bridge_offsets); ++i) b->bridge[i] = board_read(RC + bridge_offsets[i]);
-        for (unsigned i = 0; i < COUNT(port_offsets); ++i) b->port[i] = board_read(RC + port_offsets[i]) & 0xffff;
-        save_rp1(b);
-    }
-    // Outbound window 0 leads to BAR1, the peripherals, and to BAR0, the messages. rp1_msi.cpp checks both.
-    if (b->linked) {
-        const uint32_t limits = board_read(RC + 0x4070);
-        const uint64_t window = (uint64_t)(board_read(RC + 0x4080) & 0xff) << 32 | (uint64_t)(limits >> 4 & 0xfff) << 20;
-        const uint64_t bus = board_read(RC + 0x400c);
-        b->table = window + (b->bars[0] & ~15u) - bus;
-        b->peripherals = window + (b->bars[1] & ~15u) - bus;
-        b->sources = b->peripherals + SourceTable;
-        for (unsigned i = 0; i < COUNT(pll_offsets); ++i) b->clock[i] = board_read(b->peripherals + SystemPll + pll_offsets[i]);
-    }
-    if (b->linked && b->msix_control >> 31) {
-        const uint32_t entries = (b->msix_control >> 16 & 0x7ff) + 1;
-        b->entries = entries < MessageCount ? entries : MessageCount;
-        for (unsigned i = 0; i < b->entries; ++i) {
-            for (unsigned k = 0; k < 4; ++k) b->message[i][k] = board_read(b->table + 16 * i + 4 * k);
-            b->source[i] = board_read(b->sources + 4 * i) & SourceBits;
-        }
-    }
-    for (unsigned i = 0; i < 2; ++i) {
-        for (unsigned k = 0; k < COUNT(mip_offsets); ++k) b->mip[i][k] = board_read(MIP(i) + mip_offsets[k]);
-        for (unsigned k = 0; k < COUNT(gpio_offsets); ++k) b->gpio[i][k] = board_read(GPIO_BANKS + 0x20 * i + gpio_offsets[k]);
-        for (unsigned k = 0; k < COUNT(unit_offsets); ++k) b->unit[i][k] = board_read(UNIT(i) + unit_offsets[k]);
-        b->unit_control[i] = board_read(UNIT(i));
-    }
-    b->cache = board_read(UNIT_CACHE);
-    for (unsigned i = 0; i < PinWords; ++i) b->pins[i] = board_read(PINCTRL + 4 * i);
-    b->mailbox = board_read(MAILBOX + MailboxConfig);
-}
-
-// RP1's USB, display and audio read and write the memory by themselves. They must not while the
-// firmware takes the memory's clock away. Only restore_board() brings RP1 back, without their state.
-static inline void stop_board(const Board *b) {
-    if (!b->linked) return;
-    if (!b->bridge[0]) board_write(RC + Buses, DefaultBuses);
-    board_write(RC + ConfigIndex, 1u << 20);
-    set_rp1_config(4, b->command & ~(uint32_t)BusMaster);
-    (void)rp1_config(4);
-    board_wait(1000);  // for the transfers under way
+// As the kernel leaves it: RP1 in reset and the link without power.
+static inline void disconnect(void) {
     board_write(RC + PcieControl, board_read(RC + PcieControl) & ~(uint32_t)PerstReleased);
     board_write(RC + HardDebug, board_read(RC + HardDebug) | SerdesOff);
     board_wait(1000);
@@ -227,27 +157,6 @@ static inline void close_rp1(const Board *b, uint32_t index) {
     if (!b->bridge[0]) board_write(RC + Buses, 0);
 }
 
-static inline BoardStep restore_rp1(const Board *b) {
-    const uint32_t index = board_read(RC + ConfigIndex);
-    BoardStep step = open_rp1(b);
-    if (step != BoardDone) return step;
-    for (unsigned i = 0; b->express && i < COUNT(express_offsets); ++i)
-        set_rp1_config(b->express + express_offsets[i], b->express_control[i]);
-    set_rp1_config(4, b->command);
-    if (b->entries) {
-        for (unsigned i = 0; i < b->entries; ++i) board_write(b->table + 16 * i + 12, 1);
-        set_rp1_config(b->msix, b->msix_control);
-        for (unsigned i = 0; i < b->entries; ++i)
-            for (unsigned k = 0; k < 4; ++k) board_write(b->table + 16 * i + 4 * k, b->message[i][k]);
-        if (rp1_config(b->msix) >> 31 == 0 || board_read(b->table + 12) != b->message[0][3]) step = BoardMessages;
-        // The sources come last, once every message has its route.
-        for (unsigned i = 0; step == BoardDone && i < b->entries; ++i)
-            if (b->source[i]) board_write(b->sources + SourceSet + 4 * i, b->source[i]);
-    }
-    close_rp1(b, index);
-    return step;
-}
-
 // The AXP228 pulls a pin of RP1 low from a press of the power key until its event is cleared. RP1 has
 // lost the pin's settings. The driver sets it up in the same way.
 static inline BoardStep read_key(const Board *b, unsigned pin, int *pressed) {
@@ -260,52 +169,6 @@ static inline BoardStep read_key(const Board *b, unsigned pin, int *pressed) {
     *pressed = !(board_read(b->peripherals + PinLevels) >> pin & 1);
     close_rp1(b, index);
     return BoardDone;
-}
-
-// One bit for each register of RP1's system PLL that differs from before. The drivers don't set it up.
-static inline uint32_t changed_clock(const Board *b) {
-    uint32_t changed = 0;
-    for (unsigned i = 0; b->linked && i < COUNT(pll_offsets); ++i)
-        if (board_read(b->peripherals + SystemPll + pll_offsets[i]) != b->clock[i]) changed |= 1u << i;
-    return changed;
-}
-
-static inline BoardStep restore_translation(const Board *b) {
-    if ((b->cache & CacheOn) && (b->unit_control[0] | b->unit_control[1])) {
-        board_write(UNIT_CACHE, CacheOn | CacheFlush);
-        if (!board_poll(UNIT_CACHE, CacheBusy, 0, 1000)) return BoardTranslation;
-    }
-    for (unsigned i = 0; i < 2; ++i) {
-        if (!b->unit_control[i]) continue;
-        for (unsigned k = 0; k < COUNT(unit_offsets); ++k) board_write(UNIT(i) + unit_offsets[k], b->unit[i][k]);
-        board_write(UNIT(i), (b->unit_control[i] & ~(uint32_t)(UnitFaults | UnitBusy)) | UnitClear);
-        if (!board_poll(UNIT(i), UnitBusy, 0, 1000)) return BoardTranslation;
-    }
-    return BoardDone;
-}
-
-// Both report each step before it starts, and stop at the first that fails. After connect_board() RP1's
-// link is up, which is enough for read_key(). stop_board() ends that again.
-static inline BoardStep connect_board(const Board *b, void (*begin)(BoardStep)) {
-    for (unsigned i = 0; i < PinWords; ++i) board_write(PINCTRL + 4 * i, b->pins[i]);
-    for (unsigned i = 0; i < 2; ++i) {
-        for (unsigned k = 0; k < COUNT(gpio_offsets); ++k) board_write(GPIO_BANKS + 0x20 * i + gpio_offsets[k], b->gpio[i][k]);
-        for (unsigned k = 0; k < COUNT(mip_offsets); ++k) board_write(MIP(i) + mip_offsets[k], b->mip[i][k]);
-    }
-    board_write(MAILBOX + MailboxConfig, b->mailbox);
-    if (!b->linked) return BoardDone;
-    begin(BoardLink);
-    return restore_link(b);
-}
-
-static inline BoardStep restore_board(const Board *b, void (*begin)(BoardStep)) {
-    if (b->linked) {
-        begin(BoardEndpoint);
-        const BoardStep step = restore_rp1(b);
-        if (step != BoardDone) return step;
-    }
-    begin(BoardTranslation);
-    return restore_translation(b);
 }
 
 // The clock is part of the power chip, which only the firmware talks to. Registers and tags as in

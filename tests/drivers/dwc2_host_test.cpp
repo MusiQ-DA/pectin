@@ -1,6 +1,6 @@
 // Host test for the DWC2 engine against a small register model. The test
 // scripts how each launched transaction halts and inspects what was programmed.
-#include "dwc2.hpp"
+#include "dwc2_uconsole.hpp"
 
 #include <cstdio>
 #include <cstdlib>

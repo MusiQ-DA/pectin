@@ -3,24 +3,22 @@
 // the power key each time the clock wakes the board, and firmware.c presses it
 // at every third look, but the first time only after the looks have become
 // rarer. The last time is one that ends without a press.
+#include "gic_state.h"
 #include "power.h"
 #include "sleep.h"
 #include "suspend_trace.h"
 #include <stdint.h>
 
-enum { Cores = 4, Line = 50, KeyLine = 60, KeyPin = 2, Cycles = 8, LongLooks = 52, Looks = 3, BriefLooks = 6 };
+enum { Cores = 4, Line = 50, KeyPin = 2, Cycles = 8, LongLooks = 52, Looks = 3, BriefLooks = 6 };
 #define GIC   ((volatile uint32_t *)0x08000000)
 #define CLOCK ((volatile uint32_t *)0x09010000)
 #define POWER ((volatile uint32_t *)0x5f000000)
-#define SUSPEND_TO_RAM 0x7777000dULL
-#define WAKE_SOURCE    0x77770009ULL
-#define WAKE_TAKE      0x7777000aULL
-#define LOST_POWER     0x7777000fULL
+#define SLEEP_KIND     0x7777000dULL
+#define WATCH_KEY      0x7777000eULL
 #define CONTEXT        0x1122334455667788ULL
 // run.py maps the board's registers to memory. The firmware clears them.
-#define PINS    ((volatile uint32_t *)0x5e504100)
-#define ROUTES  ((volatile uint32_t *)0x5e130060)
-#define MAILBOX ((volatile uint32_t *)0x5e01389c)
+#define LINK    ((volatile uint32_t *)0x5e124064)
+#define SERDES  ((volatile uint32_t *)0x5e124304)
 #define TRACE   (*(volatile SuspendTrace *volatile *)SUSPEND_TRACE_LIVE)
 
 __asm__(".section .entry,\"ax\"\n.global _start\n_start:\n"
@@ -59,37 +57,34 @@ void start(uint64_t context) {
         hvc(CPU_OFF, 0, 0, 0);
         finish("FAIL a core did not turn off", 0);
     }
-    volatile uint8_t *targets = (volatile uint8_t *)(GIC + Targets);
+    volatile uint8_t *targets = (volatile uint8_t *)(GIC + GicTargets);
     if (!suspends) {
         targets[Line] = 5;
-        GIC[Trigger + Line / 16] = 2u << (Line % 16 * 2);
+        GIC[GicConfig + Line / 16] = 2u << (Line % 16 * 2);
         GIC[EnableSet + Line / 32] = 1u << (Line % 32);
-        POWER[WatchdogControl] = 0x122;
-        PINS[6] = 0x12345678;
-        ROUTES[0] = 0xffff0000;
-        MAILBOX[0] = 1;
-        CHECK(hvc(WAKE_SOURCE, KeyLine, 1, 0) == 0);
-        CHECK(hvc(SUSPEND_TO_RAM, 1, 28, 0) == UINT64_MAX);     // no such pin
-        CHECK(hvc(SUSPEND_TO_RAM, 1, KeyPin, 0) == 0);
-        CHECK(hvc(LOST_POWER, 0, 0, 0) == 0);
     } else {
         CHECK(context == CONTEXT && masks == 0x3c0);
         CHECK(targets[Line] == 5);
-        CHECK(GIC[Trigger + Line / 16] == 2u << (Line % 16 * 2));
+        CHECK(GIC[GicConfig + Line / 16] == 2u << (Line % 16 * 2));
         CHECK(GIC[EnableSet + Line / 32] == 1u << (Line % 32));
-        CHECK(PINS[6] == 0x12345678 && ROUTES[0] == 0xffff0000 && MAILBOX[0] == 1);
+        CHECK(!(LINK[0] & 4) && (SERDES[0] >> 27 & 1));             // the link is off, as the kernel left it
         CHECK(TRACE->magic == SUSPEND_TRACE_MAGIC && TRACE->stage == SuspendKernel && TRACE->cycles ==
               (suspends > Cycles ? LongLooks + (Cycles - 1) * Looks + BriefLooks : LongLooks + (suspends - 1) * Looks));
-        CHECK(hvc(WAKE_TAKE, KeyLine, 0, 0) == (suspends <= Cycles) && hvc(WAKE_TAKE, KeyLine, 0, 0) == 0);
-        CHECK(hvc(LOST_POWER, 0, 0, 0) == 1);
-        CHECK(POWER[WatchdogControl] == 0x5a000122 && POWER[WatchdogCountdown] == 0x5a0f0000);
+        CHECK(POWER[WatchdogControl] == 0x5a000102 && POWER[WatchdogCountdown] == 0x5a0f0000);
     }
+    CHECK(hvc(SLEEP_KIND, 1, 0, 0) == 0);  // before a core goes off, or EL2 keeps it
     for (unsigned i = 1; i < Cores; ++i) {
         CHECK(hvc(CPU_ON64, i, (uintptr_t)_start, CONTEXT + i) == 0);
         while (arrivals[i] != suspends + 1) {}
     }
     if (suspends > Cycles) hvc(SYSTEM_RESET, 0, 0, 0);
-    if (suspends == Cycles) CHECK(hvc(SUSPEND_TO_RAM, 2, KeyPin, 0) == UINT64_MAX && hvc(SUSPEND_TO_RAM, 4, KeyPin, 0) == 0);
+    // The kernel's part: it has the link on, asks EL2 to watch the key, and turns the link and the watchdog off.
+    LINK[0] = 4;
+    SERDES[0] = 0;
+    CHECK(hvc(WATCH_KEY, KeyPin, suspends == Cycles ? BriefLooks : 0, 0) == 0);
+    LINK[0] = 0;
+    SERDES[0] = 1u << 27;
+    POWER[WatchdogControl] = 0x102;
     if (!suspends) {
         CLOCK[1] = CLOCK[0] + 1;
         CLOCK[4] = 1;

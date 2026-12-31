@@ -1,6 +1,5 @@
 #include "sdio_bcm2712.hpp"
 
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -18,8 +17,7 @@ using namespace pectin::sdio;
     } \
 } while (false)
 
-constexpr uint64_t kController = 0x1001100000ULL, kGpioData = 0x107d508504ULL,
-                   kPins = 0x107d504100ULL, kGpio = 0x107d508500ULL;
+constexpr uint64_t kController = 0x1001100000ULL, kGpioData = 0x107d508504ULL;
 constexpr uint32_t kWlOn = 1u << 28, kDat0 = 1u << 20, kS18 = 1u << 24;
 
 struct Board final : TestDevice {
@@ -34,8 +32,6 @@ struct Board final : TestDevice {
     uint8_t cccr[0x120]{};
     uint8_t cis[0x200]{};
     uint32_t gpio = 0, status = 0;
-    uint32_t pins[0x30 / 4]{};
-    uint32_t open_drain = 0xffffffffu, inputs = 0xffffffffu; // The reset state of GPIO bank 0.
     bool powered = false, dat0_high = true, card_1v8 = false, stuck = false;
     unsigned power_ups = 0, switches = 0;
     bool offered_switch = false;
@@ -118,9 +114,6 @@ struct Board final : TestDevice {
 
     uint32_t read(uint64_t address, unsigned bytes) override {
         if (address == kGpioData) return gpio;
-        if (address == kGpio) return open_drain;
-        if (address == kGpio + 8) return inputs;
-        if (address >= kPins && address < kPins + sizeof(pins)) return pins[(address - kPins) / 4];
         if (address < kController || address >= kController + host.size()) return 0;
         const auto at = static_cast<uint32_t>(address - kController);
         if (at == 0x24) return dat0_high ? kDat0 : 0;
@@ -131,16 +124,12 @@ struct Board final : TestDevice {
 
     void write(uint64_t address, unsigned bytes, uint32_t value) override {
         if (address == kGpioData) {
-            CHECK((value & ~kWlOn) == (gpio & ~kWlOn)); // The other lines belong to Bluetooth and the board.
             const bool on = value & kWlOn;
             if (on && !powered) power_up();
             gpio = value;
             powered = on;
             return;
         }
-        if (address == kGpio) open_drain = value;
-        if (address == kGpio + 8) inputs = value;
-        if (address >= kPins && address < kPins + sizeof(pins)) pins[(address - kPins) / 4] = value;
         if (address < kController || address >= kController + host.size()) return;
         const auto at = static_cast<uint32_t>(address - kController);
         if (at == 0x30) {
@@ -161,16 +150,6 @@ struct Board final : TestDevice {
         store(at, bytes, value);
         if (at == 0x0c) command(value);
     }
-
-    // A sleep without power: everything returns to its reset state.
-    void lose_power() {
-        std::fill(host.begin(), host.end(), uint8_t{0});
-        std::fill(std::begin(pins), std::end(pins), 0u);
-        open_drain = inputs = 0xffffffffu;
-        gpio = status = 0;
-        powered = card_1v8 = stuck = false;
-        dat0_high = true;
-    }
 };
 
 void check_link(const Board &board, bool ddr50) {
@@ -178,10 +157,6 @@ void check_link(const Board &board, bool ddr50) {
     CHECK((board.cccr[0x13] & 0x0eu) == (ddr50 ? 8u : 2u) && (board.cccr[0x07] & 3u) == 2u);
     CHECK((board.load(0x28, 2) & 6u) == 6u && board.clock_on());
     CHECK(board.load(0x2c, 2) >> 8 == 2u); // 200 MHz / (2 * 2)
-    CHECK(board.powered && !(board.open_drain & kWlOn) && !(board.inputs & kWlOn));
-    CHECK((board.open_drain | kWlOn) == 0xffffffffu && (board.inputs | kWlOn) == 0xffffffffu);
-    CHECK((board.pins[0x0c / 4] & 0xff0f0000u) == 0x44000000u && (board.pins[0x10 / 4] & 0xffffu) == 0x3434u);
-    CHECK((board.pins[0x24 / 4] & 0x03ffc000u) == 0x02aa0000u);
 }
 
 void test_link(void (*prepare)(Board &), bool ddr50, unsigned switches, unsigned power_ups, bool level_1v8) {
@@ -202,15 +177,6 @@ void test_link(void (*prepare)(Board &), bool ddr50, unsigned switches, unsigned
         CHECK(host.restart());
         check_link(board, ddr50);
         CHECK(board.power_ups == power_ups + 1 && board.signaling_1v8() == level_1v8);
-
-        // So does the restart after a sleep without power. A sleep with power changes nothing.
-        CHECK(!host.lost_power());
-        board.lose_power();
-        board.gpio = 1u << 29; // Bluetooth may be back first.
-        CHECK(host.lost_power() && host.restart() && !host.lost_power());
-        check_link(board, ddr50);
-        CHECK(board.power_ups == power_ups + 2 && board.signaling_1v8() == level_1v8);
-        CHECK(board.gpio == (kWlOn | 1u << 29));
     }
     test_device = nullptr;
 }

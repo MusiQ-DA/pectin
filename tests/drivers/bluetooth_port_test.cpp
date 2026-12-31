@@ -20,76 +20,65 @@ static const Bytes query_reply{4, 14, 10, 1, 0x79, 0xfc, 0, 0x6b, 9, 8, 7, 6, 5}
 static const Bytes mapped_reply{4, 14, 10, 1, 0x79, 0xfc, 0, 0x5c, 9, 8, 7, 6, 5};
 
 // RTS stops the chip once the FIFO is full. The chip keeps the rest and
-// continues in the middle of the packet as soon as there is room. Without its
-// firmware it only listens at 115200 baud, and knows no chip query.
+// continues in the middle of the packet as soon as there is room.
 static struct Chip {
     static constexpr size_t kFifo = 32;
     std::deque<uint8_t> waiting, fifo;
-    Bytes command, address;
-    unsigned resets, queries, confused, records, starts;
-    uint32_t baud, next_baud;
-    bool cts = true, on = true, ready = true, broken = false;
+    Bytes command;
+    unsigned resets, queries, confused, records;
+    bool cts = true, on = true, loaded = true, restarted = false, divisor = false;
 
     void send(const Bytes &b) { waiting.insert(waiting.end(), b.begin(), b.end()); }
-    void refill();
-    void power(bool up) {
-        if (up && !on) { ++starts; ready = false; records = 0; baud = kBaudInit; next_baud = 0; }
-        on = up;
-        if (!up) { waiting.clear(); command.clear(); }
+    void refill() {
+        while (fifo.size() < kFifo && !waiting.empty()) {
+            fifo.push_back(waiting.front());
+            waiting.pop_front();
+        }
     }
-    void receive(uint8_t b);
+    void power(bool enabled) {
+        if (!enabled) {
+            waiting.clear();
+            fifo.clear();
+            command.clear();
+            loaded = false;
+            records = 0;
+        }
+        on = restarted = enabled;
+    }
+    void receive(uint8_t b) {
+        assert(on);
+        command.push_back(b);
+        if (command[0] != 1) { ++confused; command.clear(); return; }
+        if (command.size() < 4 || command.size() < 4u + command[3]) return;
+        if (command == reset) { ++resets; send(reset_reply); }
+        if (command == query) { ++queries; send(query_reply); }
+        if (restarted && command[2] == 0xfc && command != query) {
+            if (command[1] == 0x4c) ++records;
+            if (records == kRecords) loaded = true;
+            send({4, 14, 4, 1, command[1], command[2], 0});
+        }
+        command.clear();
+    }
+    // The firmware file: 251 records with 251 bytes each, and a shorter one.
+    static constexpr unsigned kRecords = 252;
 } chip;
+static const MmioRegion *gio, *hcd;
 
-static struct Uart {
-    uint32_t dll, dlh, ier, lcr, mcr;
-    uint32_t baud() const { return kUartClkHz / 16u / std::max(dll | dlh << 8, 1u); }
-} uart;
-
-static bool listens() { return chip.on && !chip.broken && uart.baud() / 10000 == chip.baud / 10000; }
-
-void Chip::refill() {
-    if (next_baud && waiting.empty() && fifo.empty()) { baud = next_baud; next_baud = 0; }
-    while (listens() && fifo.size() < kFifo && !waiting.empty()) {
-        fifo.push_back(waiting.front());
-        waiting.pop_front();
-    }
-}
-void Chip::receive(uint8_t b) {
-    if (!listens()) return;
-    command.push_back(b);
-    if (command[0] != 1) { ++confused; command.clear(); return; }
-    if (command.size() < 4 || command.size() < 4u + command[3]) return;
-    const unsigned op = command[1] | command[2] << 8;
-    if (command == reset) { ++resets; send(reset_reply); }
-    else if (command == query && ready) { ++queries; send(query_reply); }
-    else if (op == 0xfc18 || op == 0xfc2e || op == 0xfc4c || op == 0xfc01 || op == 0x1001) {
-        send({4, 14, 4, 1, command[1], command[2], 0});
-        if (op == 0xfc18) next_baud = command[6] | command[7] << 8 | command[8] << 16;
-        if (op == 0xfc01) address.assign(command.begin() + 4, command.end());
-        if (op == 0xfc4c && ++records == 248) { ready = true; next_baud = kBaudInit; }
-    }
-    command.clear();
+static uint8_t firmware_byte(uint32_t offset) {
+    const uint32_t record = offset / 254, at = offset % 254;
+    return at == 0 ? 0x4c : at == 1 ? 0xfc : at == 2 ? (record == 251 ? 49 : 251) : uint8_t(offset);
 }
 
 void pectin::time_passes() { chip.refill(); clock_ns += 100000; }
 
-static const MmioRegion *firmware, *gpio;
-
-// 247 full records and a last one of 77 bytes.
-static uint8_t firmware_byte(uint32_t at) {
-    const uint32_t record = at / 258, in = at % 258;
-    return in == 0 ? 0x4c : in == 1 ? 0xfc : in == 2 ? (record == 247 ? 77 : 255) : 0;
-}
-
 uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
-    if (this == firmware) {
+    if (this == gio) return 0;
+    if (this == hcd) {
         uint32_t word = 0;
-        for (unsigned i = 0; i < 4; ++i) word |= uint32_t(firmware_byte(offset + i)) << (8 * i);
+        for (unsigned i = 0; i < 4; ++i) word |= uint32_t(firmware_byte(offset + i)) << 8 * i;
         return word;
     }
-    if (this == gpio) return offset == kGioData && chip.on ? kBtOnBit : 0;
-    if (offset == kUartLcr) return uart.lcr;
-    if (offset == kUartMcr) return uart.mcr;
+    if (offset == kUartLsr) chip.refill();
     if (offset == kUartLsr) return (chip.fifo.empty() ? 0 : kLsrDr) | (chip.cts ? kLsrThre | kLsrTemt : 0);
     if (offset != kUartRbrThrDll || chip.fifo.empty()) return 0;
     const auto b = chip.fifo.front();
@@ -97,21 +86,13 @@ uint32_t MmioRegion::rd32(uint32_t offset) const noexcept {
     return b;
 }
 void MmioRegion::wr32(uint32_t offset, uint32_t value) const noexcept {
-    if (this == gpio) {
+    if (this == gio) {
         if (offset == kGioData) chip.power(value & kBtOnBit);
         return;
     }
-    if (offset == kUartLcr) uart.lcr = value;
-    if (offset == kUartMcr) uart.mcr = value;
-    if (offset == kUartIirFcr) chip.fifo.clear();
-    if (offset == kUartIerDlh) (uart.lcr & kLcrDlab ? uart.dlh : uart.ier) = value;
-    if (offset != kUartRbrThrDll) return;
-    if (uart.lcr & kLcrDlab) uart.dll = value;
-    else chip.receive(uint8_t(value));
+    if (offset == kUartLcr) chip.divisor = value & kLcrDlab;
+    if (offset == kUartRbrThrDll && !chip.divisor) chip.receive(uint8_t(value));
 }
-
-extern "C" void *kpi_registerPrioritySleepWakeInterest(
-    IOReturn (*)(void *, void *, uint32_t, IOService *, void *, unsigned long), void *, void *) { std::abort(); }
 
 struct Port {
     IOLock lock{};
@@ -121,22 +102,14 @@ struct Port {
 
     explicit Port(bool irq = true) {
         chip = {};
-        chip.baud = kBaudHigh;
-        uart = {2, 0, 0, kLcr8n1, kMcrRtsAfe};
-        firmware = &s.hcd;
-        gpio = &s.gio;
-        s.hw_ready = true;
-        s.line = kLcr8n1;
-        s.modem = kMcrRtsAfe;
-        s.is_d0 = true;
-        const uint8_t address[] = {1, 2, 3, 4, 5, 6};
-        std::memcpy(s.address, address, sizeof address);
         s.lock = &lock;
         s.irq_lock = &irq_lock;
         s.irq_enabled = irq;
         s.rx_buf = rx.data();
         s.tx_buf = tx.data();
         s.port_state = kPdSTxqEmpty | kPdSTxqLowWater | kPdSRxqEmpty;
+        gio = &s.gio;
+        hcd = &s.hcd;
     }
     // Run the worker until it has nothing left to do.
     void work() {
@@ -150,22 +123,6 @@ struct Port {
         process = who;
         assert(bt_acquire_port(&s, false) == kIOReturnSuccess);
         assert(bt_execute_event(&s, kPdEActive, 1) == kIOReturnSuccess);
-    }
-    // macOS gives up the CPU and gets it back. Losing the power resets UART and chip.
-    void sleep(bool keep_power) {
-        power::CapabilityChange off{0, 0, 1, 0, 1, 0}, on{0, 0, 1, 0, 0, 1};
-        assert(system_power(&s, nullptr, power::capability_change, nullptr, &off, 0) == kIOReturnSuccess);
-        if (!keep_power) {
-            uart = {};
-            chip.fifo.clear();
-            chip.power(false);
-            chip.power(true); // EL2 puts BT_ON back
-        }
-        assert(system_power(&s, nullptr, power::capability_change, nullptr, &on, 0) == kIOReturnSuccess);
-    }
-    bool opens() {
-        try { return bt_acquire_port(&s, false) == kIOReturnSuccess; }
-        catch (Blocked) { return false; }
     }
     void close() {
         assert(bt_execute_event(&s, kPdEActive, 0) == kIOReturnSuccess);
@@ -228,7 +185,7 @@ static unsigned reopen(bool irq) {
 static bool half_sent() {
     Port p;
     p.open();
-    p.write({1, 9, 0x10, 0, 1, 2, 0xfc, 6, 1, 2, 3, 4, 5, 6});
+    p.write({1, 9, 0x10, 0, 1, 1, 0xfc, 6, 1, 2, 3, 4, 5, 6});
     for (int i = 0; i < 7; ++i) {
         const auto b = p.s.tx_buf[p.s.tx_head++];
         --p.s.tx_count;
@@ -285,83 +242,37 @@ static bool bluetool() {
     return own.size() == 22 && !chip.resets && p.read() == mapped_reply;
 }
 
-static const Bytes hardware_error{4, 16, 1, 1};
-
-static bool shallow_sleep() {
+// The chip loses its firmware while the system sleeps. The driver loads it again and
+// tells bluetoothd, also when a packet was cut short in both directions.
+static Port *sleeper;
+static bool was_off;
+static bool sleeps(bool open) {
     Port p;
-    p.open();
-    chip.send(query_reply);
-    p.sleep(true);
+    sleeper = &p;
+    was_off = false;
+    if (open) p.open();
+    chip.send({2, 0x0b, 0x20, 0xff, 0x03, 1, 2, 3});
+    p.work();
+    if (open) p.write({1, 9, 0x10, 0});
+    p.s.sleep_requested = true;
+    while_asleep = [] {
+        was_off = !chip.on && sleeper->s.asleep;
+        sleeper->s.sleep_requested = false;
+    };
+    p.work();
+    while_asleep = nullptr;
+    if (!was_off || !chip.on || !chip.loaded || chip.confused || p.s.asleep) return false;
+    if (!open) {
+        p.open();
+    } else if (p.read() != Bytes{4, 0x10, 1, 1}) {
+        return false;
+    }
+    p.write(reset);
     p.write(query);
     p.work();
-    Bytes expected = mapped_reply;
+    Bytes expected = reset_reply;
     expected.insert(expected.end(), mapped_reply.begin(), mapped_reply.end());
-    return !chip.starts && p.read() == expected;
-}
-
-// bluetoothd hears of it at once, its last words reach nobody, and it can only
-// come back once the chip has its firmware again.
-static bool power_lost(bool irq) {
-    Port p(irq);
-    p.open();
-    p.write({1, 9, 0x10, 0});
-    p.sleep(false);
-    const bool told = p.read() == hardware_error;
-    p.write({1, 9});
-    p.close();
-    const bool waits = !p.opens();
-    p.work();
-    const bool started = chip.ready && chip.records == 248 && chip.starts == 2 && !chip.confused &&
-                         chip.address == Bytes{6, 5, 4, 3, 2, 1} && uart.baud() == kBaudHigh;
-    p.open();
-    p.write(query);
-    p.work();
-    return told && waits && started && p.read() == mapped_reply;
-}
-
-// The old session stays cut off when the chip is faster than bluetoothd.
-static bool late_exit() {
-    Port p;
-    p.open();
-    p.sleep(false);
-    p.work();
-    const unsigned resets = chip.resets;
-    p.write(reset);
-    p.work();
-    const bool silent = chip.resets == resets && p.read() == hardware_error;
-    p.close();
-    p.open();
-    p.write(reset);
-    p.work();
-    return silent && p.read() == reset_reply;
-}
-
-// Closed port: nobody to tell. A second loss in the middle of the start begins it again.
-static bool lost_twice() {
-    Port p;
-    p.sleep(false);
-    p.s.restart_due = false;
-    p.s.restarting = true;
-    p.sleep(false);
-    p.s.restarting = false;
-    p.work();
-    p.open();
-    p.write(query);
-    p.work();
-    return chip.ready && p.read() == mapped_reply;
-}
-
-// A chip that does not answer leaves the port shut until a later wake.
-static bool dead_chip() {
-    Port p;
-    chip.broken = true;
-    p.sleep(false);
-    p.work();
-    const bool shut = bt_acquire_port(&p.s, false) == kIOReturnNotReady;
-    chip.broken = false;
-    p.sleep(true);
-    p.work();
-    return shut && p.opens();
+    return p.read() == expected;
 }
 
 int main() {
@@ -376,10 +287,7 @@ int main() {
     check("wakeup after a full ring", wakes_after_full_ring());
     check("recovery from a truncated packet", recovers());
     check("BlueTool session", bluetool());
-    check("sleep with power", shallow_sleep());
-    check("sleep without power", power_lost(true) && power_lost(false));
-    check("bluetoothd slower than the chip", late_exit());
-    check("power lost while the chip starts", lost_twice());
-    check("chip that does not start", dead_chip());
+    check("sleep with the port open", sleeps(true));
+    check("sleep with the port closed", sleeps(false));
     return failed != 0;
 }

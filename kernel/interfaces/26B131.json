@@ -17,7 +17,9 @@
       "count": 77,
       "methods": {
         "kSlotMdGetLength": [62, "__ZNK18IOMemoryDescriptor9getLengthEv"],
-        "kSlotMdGetPhysicalSegment": [43, "__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj"]
+        "kSlotMdGetPhysicalSegment": [43, "__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj"],
+        "kSlotMdPrepare": [67, "__ZN25IOGeneralMemoryDescriptor7prepareEj"],
+        "kSlotMdComplete": [68, "__ZN25IOGeneralMemoryDescriptor8completeEj"]
       }
     },
     "__ZTV8AppleSMC": {
@@ -48,6 +50,8 @@
       "count": 385,
       "constant": "kVtableSlotsAppleUSBHostController",
       "methods": {
+        "kSlotUsbHcLowerPower": [286, "__ZN22AppleUSBHostController20lowerOnePowerStateToEm"],
+        "kSlotUsbHcRaisePower": [287, "__ZN22AppleUSBHostController20raiseOnePowerStateToEm"],
         "kSlotUsbHcCreatePorts": [360, "__ZN22AppleUSBHostController11createPortsEv"]
       }
     },
@@ -58,9 +62,9 @@
         "kSlotUsb20ClosePipeGated": [329, "__ZN24AppleUSB20HostController14closePipeGatedEP13IOUSBHostPipe"],
         "kSlotUsbHcCurrentMicroframe": [345, "__ZN22AppleUSBHostController17currentMicroframeERyS0_"],
         "kSlotUsbHcReferenceMicroframe": [346, "__ZN22AppleUSBHostController19referenceMicroframeERyS0_"],
-        "kSlotUsb20SetupSplitRouting": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
-        "kSlotUsb20CreateSetAddressPipeGated": [388, "___cxa_pure_virtual"],
-        "kSlotUsb20AddressInUse": [390, "___cxa_pure_virtual"]
+        "kSlotUsbHc20SetRoute": [386, "__ZN24AppleUSB20HostController28setupSplitTransactionRoutingEtjtj"],
+        "kSlotUsbHc20CreateAddressPipe": [388, "___cxa_pure_virtual"],
+        "kSlotUsbHc20AddressInUse": [390, "___cxa_pure_virtual"]
       }
     },
     "__ZTV16AppleUSBHostPort": {
@@ -74,23 +78,22 @@
         "kSlotUsbReqComplete": [45, "__ZN17AppleUSBIORequest8completeEv"],
         "kSlotUsbReqCancel": [46, "__ZN17AppleUSBIORequest6cancelEv"],
         "kSlotUsbReqGetBuffer": [48, "__ZNK17AppleUSBIORequest9getBufferEv"],
+        "kSlotUsbReqGetTimeout": [49, "__ZNK17AppleUSBIORequest20getCompletionTimeoutEv"],
         "kSlotUsbReqGetIOLength": [50, "__ZNK17AppleUSBIORequest11getIOLengthEv"],
+        "kSlotUsbReqGetClient": [51, "__ZNK17AppleUSBIORequest9getClientEv"],
         "kSlotUsbReqGetRequest": [52, "__ZNK17AppleUSBIORequest10getRequestEv"],
         "kSlotUsbReqGetStartFrame": [53, "__ZNK17AppleUSBIORequest13getStartFrameEv"],
-        "kSlotUsbReqGetTransactionList": [54, "__ZNK17AppleUSBIORequest18getTransactionListEv"],
+        "kSlotUsbReqGetTransactions": [54, "__ZNK17AppleUSBIORequest18getTransactionListEv"],
         "kSlotUsbReqGetNumTransactions": [55, "__ZNK17AppleUSBIORequest18getNumTransactionsEv"],
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],
-        "kSlotUsbReqGetDevice": [75, "__ZNK17AppleUSBIORequest9getDeviceEv"],
         "kSlotUsbReqGetPipe": [76, "__ZNK17AppleUSBIORequest7getPipeEv"]
       }
     },
     "__ZTV12AppleUSBVHCI": {
       "count": 396,
       "methods": {
-        "kSlotUsbHcCreateDevice": [297, "__ZN12AppleUSBVHCI12createDeviceE31tInternalUSBHostConnectionSpeedjj"],
-        "kSlotUsbHcDestroyDevice": [298, "__ZN12AppleUSBVHCI13destroyDeviceEP15IOUSBHostDevice"],
         "kSlotUsbHcCreatePipeGated": [322, "__ZN12AppleUSBVHCI15createPipeGatedEPN22AppleUSBHostController14CreatePipeArgsERP13IOUSBHostPipe"],
         "kSlotUsbHcIoGated": [323, "__ZN12AppleUSBVHCI7ioGatedEP19AppleUSBHostRequest"],
         "kSlotUsbHcAbortPipeGated": [324, "__ZN12AppleUSBVHCI14abortPipeGatedEP13IOUSBHostPipeiP9IOService"],
@@ -257,7 +260,8 @@
       "constant": "kVtableSlotsIONVRAMController",
       "methods": {
         "kSlotNvramRegisterService": [188, "__ZN17IONVRAMController15registerServiceEj"],
-        "kSlotNvramSync": [272, "__ZN17IONVRAMController4syncEv"],
+        "kSlotNvramSelect": [273, "__ZN17IONVRAMController6selectEj"],
+        "kSlotNvramEraseBank": [274, "__ZN17IONVRAMController9eraseBankEv"],
         "kSlotNvramRead": [275, "___cxa_pure_virtual"],
         "kSlotNvramWrite": [276, "___cxa_pure_virtual"]
       }
@@ -279,13 +283,16 @@
         "kSlotSetProperties": [100, "__ZN15IORegistryEntry13setPropertiesEP8OSObject"],
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
-        "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
+        "kSlotSetAggressiveness": [254, "__ZN9IOService17setAggressivenessEmm"],
         "kSlotSetPowerState": [259, "__ZN9IOService13setPowerStateEmPS_"],
+        "kSlotMaxCapabilityForDomainState": [260, "__ZN9IOService27maxCapabilityForDomainStateEm"],
+        "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],
         "kSlotMatchPropertyTableScore": [205, "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"],
         "kSlotMatchPropertyTable": [206, "__ZN9IOService18matchPropertyTableEP12OSDictionary"],
         "kSlotGetWorkLoop": [215, "__ZNK9IOService11getWorkLoopEv"],
+        "kSlotCallPlatformFunction": [221, "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"],
         "kSlotNewUserClient5": [244, "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"],
         "kSlotNewUserClient4": [245, "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"]
       }

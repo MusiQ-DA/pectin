@@ -18,14 +18,14 @@ struct IOService : IORegistryEntry {};
 struct IOLock { bool held; };
 struct IOSimpleLock { bool held; };
 using IOReturn = int;
-using IOOptionBits = uint32_t;
 inline constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 1, kIOReturnExclusiveAccess = 2,
-                          kIOReturnNotOpen = 3, kIOReturnAborted = 4, kIOReturnNotReady = 5;
+                          kIOReturnNotOpen = 3, kIOReturnAborted = 4;
 inline constexpr int kThreadWaiting = -1;
 
 inline const char *process = "bluetoothd";
 inline uint64_t clock_ns = 1000000000;
 void time_passes();
+inline void (*while_asleep)(); // Runs instead of a wait without a deadline.
 
 struct MmioRegion {
     bool map(uint64_t, size_t) noexcept { return true; }
@@ -37,29 +37,33 @@ template<class... Args> void klog(const char *, Args...) {}
 inline void mem_zero(void *p, size_t n) { std::memset(p, 0, n); }
 inline void mem_copy(void *to, const void *from, size_t n) { std::memcpy(to, from, n); }
 inline uint64_t now_usec() { return clock_ns / 1000; }
-inline void udelay(uint32_t us) { clock_ns += us * 1000ull; time_passes(); }
+inline void udelay(uint32_t us) { clock_ns += us * 1000ull; }
 
 inline void kpi_IOLockLock(IOLock *l) { assert(!l->held); l->held = true; }
 inline void kpi_IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; time_passes(); }
-inline int kpi_IOLockSleep(IOLock *l, void *, uint32_t) { l->held = false; throw Blocked{}; }
+inline int kpi_IOLockSleep(IOLock *l, void *, uint32_t) {
+    if (while_asleep) return while_asleep(), 0;
+    l->held = false;
+    throw Blocked{};
+}
 inline int kpi_IOLockSleepDeadline(IOLock *l, void *, uint64_t, uint32_t) { l->held = false; throw Blocked{}; }
 inline void kpi_IOLockWakeup(IOLock *, void *, bool) {}
 inline void kpi_IOSimpleLockLock(IOSimpleLock *l) { assert(!l->held); l->held = true; }
 inline void kpi_IOSimpleLockUnlock(IOSimpleLock *l) { assert(l->held); l->held = false; }
-extern "C" inline bool kpi_ml_set_interrupts_enabled(bool) { return true; }
+inline bool kpi_ml_set_interrupts_enabled(bool) { return true; }
 inline void kpi_clock_get_uptime(uint64_t *now) { *now = clock_ns; }
 inline void kpi_nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
 inline int kpi_assert_wait_deadline(void *, uint32_t, uint64_t) { return kThreadWaiting; }
 inline int kpi_thread_block(void (*)(void *, int)) { throw Blocked{}; }
 inline int kpi_thread_wakeup_prim(void *, bool, int) { return 0; }
 inline void kpi_proc_selfname(char *name, int size) { std::strncpy(name, process, size - 1); }
-inline void kpi_IOSleep(uint32_t ms) { clock_ns += ms * 1000000ull; time_passes(); }
+inline void kpi_IOSleep(uint32_t ms) { clock_ns += ms * 1000000ull; }
 
 // Startup and registration are compiled but not run.
 inline IOLock *kpi_IOLockAlloc() { std::abort(); }
 inline IOSimpleLock *kpi_IOSimpleLockAlloc() { std::abort(); }
 inline void *kpi_IOMallocData(size_t) { std::abort(); }
-inline void kpi_IOCreateThread(void (*)(void *), void *) { std::abort(); }
+inline void *kpi_IOCreateThread(void (*)(void *), void *) { std::abort(); }
 inline IORegistryEntry *kpi_IOBSDRegistryEntryForDeviceTree(const char *) { std::abort(); }
 inline OSObject *kpi_IORegistryEntry_copyProperty(IORegistryEntry *, const char *) { std::abort(); }
 inline void kpi_IORegistryEntry_setName(IOService *, const char *, const void *) {}

@@ -2,12 +2,15 @@
 // and suspends to RAM, which resets the core and the interrupt controller. A
 // fifth core answers as the firmware's mailbox and the PCIe controller do.
 // run.py maps their registers to memory at 0x5e000000.
+#include "gic_state.h"
 #include "power.h"
 #include "sleep.h"
 #include "suspend_trace.h"
 #include <stdint.h>
 
 #define SHIM  0x40200000ULL
+#define TREE   0x5d000000UL
+#define RECORD FIRMWARE_TREE_RECORD_PA
 #define CLOCK ((volatile uint32_t *)0x09010000)
 #define GIC   ((volatile uint32_t *)0x08000000)
 #define CPUIF ((volatile uint32_t *)0x08010000)
@@ -56,8 +59,8 @@ static void reset_distributor(void) {
         GIC[PendingSet + 0x20 + i] = UINT32_MAX;
         GIC[0x80/4 + i] = UINT32_MAX;
     }
-    for (unsigned i = 8; i < 72; ++i) GIC[0x400/4 + i] = GIC[Targets + i] = 0;
-    for (unsigned i = 2; i < 18; ++i) GIC[Trigger + i] = 0;
+    for (unsigned i = 8; i < 72; ++i) GIC[0x400/4 + i] = GIC[GicTargets + i] = 0;
+    for (unsigned i = 2; i < 18; ++i) GIC[GicConfig + i] = 0;
     GIC[0] = 3;
 }
 
@@ -146,7 +149,6 @@ uint64_t call(uint64_t id, uint64_t a, uint64_t b, uint64_t c) {
         if (press) ++state->presses, state->looks = 0;
         BOARD(Rp1 + 0xd0014) = BOARD(Rp1 + 0xf000c) = 0;
         reset_distributor();
-        *(volatile uint32_t *)0x5e50411c = *(volatile uint32_t *)0x5e130060 = *(volatile uint32_t *)0x5e01389c = 0;
         while (!CLOCK[5]) {}
         reset_core();
         leave(a, b, 0);
@@ -162,12 +164,21 @@ void start(uint64_t core) {
     BOARD(Mailbox + 0x18) = MailEmpty;
     BOARD(0x119508) = 1;             // calibrated
     BOARD(Rc + 0x4068) = 0xb0;       // the link is up
-    BOARD(Rc + 0x4064) = 4;
     BOARD(Rc + 0x18) = 0x10100;
     BOARD(Rc + 0x8000) = 0x00011de4;
     BOARD(Rc + 0x8004) = 6;
     BOARD(Rc + 0x8014) = Rp1;
     *(volatile uint64_t *)SUSPEND_TRACE_LIVE = (uintptr_t)LIVE;  // as stage 1 does
+    // /chosen/bootloader { suspend-to-ram = <1>; }, up to the closing tokens.
+    static const uint32_t tree[] = {
+        0xd00dfeed, 111, 40, 96, 0, 17, 16, 0, 0, 0,
+        1, 0, 1, 0x63686f73, 0x656e0000, 1, 0x626f6f74, 0x6c6f6164, 0x65720000, 3, 4, 0, 1, 9,
+        0x73757370, 0x656e642d, 0x746f2d72, 0x616d0000,
+    };
+    for (unsigned i = 0; i < sizeof tree / 4; ++i) ((volatile uint32_t *)TREE)[i] = __builtin_bswap32(tree[i]);
+    ((volatile uint32_t *)RECORD)[0] = TREE;
+    ((volatile uint32_t *)RECORD)[1] = 0;
+    ((volatile uint32_t *)RECORD)[2] = 111;
     reset_distributor();
     reset_core();
     leave(SHIM, 0, 0);

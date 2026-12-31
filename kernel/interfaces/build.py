@@ -74,6 +74,7 @@ SOURCES = [
     "display_iommu.cpp",
     "display_bcm2712.cpp",
     "dsi_rp1.cpp",
+    "monitor_service.cpp",
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
     "hdmi_audio_iokit.cpp",
@@ -84,11 +85,11 @@ SOURCES = [
     "registry.cpp",
     "rp1.cpp",
     "cam_rp1_csi.cpp",
-    "cam_uvc_bridge.cpp",
+    "cam_service.cpp",
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
     "watchdog_service.cpp",
-    "suspend_bcm2712.cpp",
+    "sleep.cpp",
     "smc_pi5.cpp",
     "battery_uconsole.cpp",
     "brightness_uconsole.cpp",
@@ -103,9 +104,8 @@ SOURCES = [
     "nvstore_ean.cpp",
     "apple_usb.cpp",
     "apple_usb_dma.cpp",
-    "dwc2_host.cpp",
+    "usb_uconsole.cpp",
     "keyboard_uconsole.cpp",
-    "usb_device.cpp",
     "power_supply.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
@@ -374,20 +374,20 @@ def main() -> None:
     # service, the display and the SD card use -Os: their hardware does the work, and a command to an SD
     # card takes far longer than the code around it. NVMe keeps -O2.
     compact = {
-        "header.cpp", "uconsole.cpp", "dsi_rp1.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp", "dwc2_host.cpp",
+        "header.cpp", "uconsole.cpp", "dsi_rp1.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_service.cpp", "usb_uconsole.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp", "rp1_audio_iokit.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
-        "battery_uconsole.cpp", "brightness_uconsole.cpp", "keyboard_uconsole.cpp", "suspend_bcm2712.cpp",
+        "battery_uconsole.cpp", "brightness_uconsole.cpp", "keyboard_uconsole.cpp",
         "panic_log.cpp", "watchdog_service.cpp", "cpu_report.cpp", "act_led.cpp", "wifi_native_boot.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp", "watchdog.cpp", "power_supply.cpp", "root_search.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp", "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
+        "sleep.cpp", "monitor_service.cpp", "apple_usb.cpp",
     }
     size_opt_sources = {
-        "v3d_service.cpp", "v3d71_hw.cpp", "display_bcm2712.cpp", "sdhci_bcm2712.cpp", "usb_device.cpp",
-        "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
-        "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
+        "v3d_service.cpp", "v3d71_hw.cpp", "display_bcm2712.cpp", "sdhci_bcm2712.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
+        "cyw43455_link.cpp", "sdio_bcm2712.cpp", "eth_rp1_macb.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):
