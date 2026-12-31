@@ -25,6 +25,7 @@ struct OSDictionary;
 namespace fan { struct Config; }
 namespace led { struct Config; }
 namespace header { struct Config; }
+namespace dsi { struct Config; }
 namespace sd { enum class Queueing : uint8_t; }
 namespace xhci::host { struct Tuning; }
 namespace supply { struct Supply; }
@@ -50,6 +51,8 @@ bool ethernet_interrupt() noexcept;
 const header::Config &ports() noexcept;
 /* Reserve internal carrier GPIOs from the 40-pin header API (call before header::start). */
 void reserve_header_pins(uint32_t mask) noexcept;
+// Displays on CAM/DISP 0 and 1.
+const dsi::Config &display_port() noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;

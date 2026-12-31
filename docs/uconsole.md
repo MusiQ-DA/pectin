@@ -376,9 +376,7 @@ because a handheld is put away for hours and has no other key that should wake i
 don't allow it, the uConsole uses the shallow [sleep](runtime.md#sleep) of every Pi instead. The display and the cores
 stop, everything else keeps its power, and the power key wakes it too.
 
-On 31 December 2026 a uConsole started from microSD woke up nine times in a row from short sleeps and once from 12 minutes,
-with a test build that ends them by itself. The power key ended one of 26 minutes with a user logged in. The card, the
-keyboard, Wi-Fi and the clock were right each time. macOS started from NVMe is not tested yet.
+macOS started from NVMe is untested with it.
 
 [sleep.md](sleep.md) describes how it works on every board. This section has what differs here.
 
@@ -396,6 +394,8 @@ keyboard, Wi-Fi and the clock were right each time. macOS started from NVMe is n
     has a deep sleep for every Pi, that would be a second implementation of the same work.
 - **The other cores come on between two suspends.** The firmware restarts them after each, and it only cuts the power once
   all cores are down. EL2 turns them on and off again, as Linux does.
+- **Scheduled wakes don't end it**, as in the [deep sleep of a Pi](sleep.md#requirements-and-limits). On battery, macOS would
+  otherwise wake the uConsole for its upkeep.
 - **The watchdog stays on.** EL2 starts it before the first suspend. On the CM5 the countdown stands still while the power
   is off and is back at 16 seconds when the cores run again (bootloader of 2 December 2026). If the link to RP1 fails
   three times, EL2 restarts the board itself. If the bootloader never comes back from a suspend, only removing the
@@ -469,16 +469,14 @@ was off. A full charge of 6000 mAh lasts about 21 hours at 1 W, which is calcula
 
 ### Shared Pectin services that stay off
 
-- **USB-C port.** It uses the same DWC2 controller as the built-in keyboard, which needs it as a host. This build leaves
-  both drivers of [the Pi's port](usb-c.md) out, because the window for the drivers' code is full. So on another Pi it
-  has no network connection over USB-C and no USB devices there.
+- **USB-C port.** It uses the same DWC2 controller as the built-in keyboard, which needs it as a host.
 - **Power supply report.** It describes a USB-C supply on the Pi's own connector. The uConsole is powered through the AXP228.
 - **Films without the GPU.** Pectin can give a film its own HVS plane. The uConsole's desktop is composed and turned
   first, and that step has no plane for a film, so films are drawn by the GPU.
 
 ## DSI panel driver
 
-Files: `drivers/display/dsi_rp1.hpp/.cpp` (RP1 DSI1 + D-PHY + DMA + clock
+Files: `drivers/display/dsi_uconsole.hpp/.cpp` (RP1 DSI1 + D-PHY + DMA + clock
 setup), `drivers/display/panel_cwu50.hpp` (init tables and variant selection),
 `drivers/display/backlight_ocp8178.hpp/.cpp`, and a small
 `drivers/display/display_uconsole.*` backend that plugs into the existing
@@ -505,7 +503,7 @@ sends it to the panel:
   the DSI backend early in `register_display()` and **do not** touch HDMI, the
   DDC/EDID mailbox or the HDMI hot-plug thread. The HVS composes into memory
   there, see "Hardware cursor".
-- **Keep Pectin's V3D direct-to-scanout path** (`enable_dual_presentation`,
+- **Keep Pectin's V3D direct-to-scanout path** (`enable_display_swaps`,
   `direct_acquire`, `direct_finish`): WindowServer renders straight into the
   desktop buffer through V3D, and a flip asks for a new composition.
   Only the HVS-specific part of `scanout_flip_for_display` is replaced by the
@@ -522,6 +520,10 @@ sends it to the panel:
   helpers. Stage 1 (before the kext) still uses the firmware framebuffer, so on
   uConsole the panel is black until `register_display()` runs; an early
   Stage-1 logo is a later optional step, not part of this design.
+
+Pectin's [driver for displays on CAM/DISP](displays.md) (`dsi_rp1.cpp`) uses the same hardware, but only for panels that need
+no commands and no driver for power or backlight. The uConsole's panel needs all of these, and its desktop is turned by the
+HVS. So it keeps its own driver, `dsi_uconsole.cpp`.
 
 ### Performance budget
 
@@ -1122,7 +1124,7 @@ RP1 on GPIO12/13 starts from `finish_search()` too (see
 | `drivers/power/pwrbtn.cpp` (refactor) | shared HID power-button service + GPIO/AXP backends |
 | `drivers/display/panel_cwu50.hpp` | panel timing, variant selection, DCS init tables |
 | `drivers/display/dsi_rp1_regs.hpp` | DSI host/DMA/MIPI CFG/clock register definitions and calculations |
-| `drivers/display/dsi_rp1.hpp/.cpp` | clock/PLL/D-PHY/host/DMA bring-up and scanout |
+| `drivers/display/dsi_uconsole.hpp/.cpp` | clock/PLL/D-PHY/host/DMA bring-up and scanout |
 | `drivers/display/backlight_ocp8178.hpp` | EasyScale waveform/level table, host-testable |
 | `drivers/display/writeback.hpp` | rotation, display list, MOP registers and buffer states, host-testable |
 | `drivers/display/writeback_engine.hpp` | HVS/MOP start, interrupt, timeout and abort |

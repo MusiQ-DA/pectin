@@ -20,10 +20,10 @@ extern "C" __attribute__((visibility("hidden"),noinline)) void *memcpy(void *dst
     return dst;
 }
 extern "C" __attribute__((visibility("hidden"),noinline)) void *memmove(void *dst,const void *src,size_t n) noexcept {
-    if (uintptr_t(dst)-uintptr_t(src)>=n) return memcpy(dst,src,n);
     volatile auto *d=static_cast<volatile uint8_t *>(dst);
     const auto *s=static_cast<const uint8_t *>(src);
-    while (n--) d[n]=s[n];
+    if (d<=s) for (size_t i=0;i<n;++i) d[i]=s[i];
+    else while (n--) d[n]=s[n];
     return dst;
 }
 

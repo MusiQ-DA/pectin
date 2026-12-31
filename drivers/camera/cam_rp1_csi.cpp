@@ -12,6 +12,8 @@
 
 #include "cam_rp1_csi.hpp"
 #include "cam_service.hpp"
+#include "boot_device.hpp"
+#include "dsi_tree.hpp"
 #include "rp1_msi.hpp"
 
 #include "rp1.hpp"
@@ -602,6 +604,7 @@ void camera_probe_thread(void *arg) noexcept {
             /* The uConsole panel is on DSI1, which shares CAM1's MIPI block and
              * D-PHY. Selecting CSI there takes the D-PHY away from the panel. */
             if (p == 1u && uconsole::present()) continue;
+            if (bootdev::display_port().reserved[p]) continue;
             probe_single_port_locked(*s, p);
             if (s->ports[p].probe.id != SensorId::None) setup_port_irq_locked(*s, p);
         }

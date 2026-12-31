@@ -60,9 +60,10 @@ struct EdidTiming {
     uint8_t vic;
     bool preferred;
     uint8_t hdr_peak;             /* shown as HDR10 with this peak brightness (EDID code), 0: SDR */
+    bool ycc422;                  /* HDR10 goes out as YCbCr 4:2:2 instead of RGB */
 
-    // Clock of the cable, in characters per second. Ten bits per color need a quarter more.
-    constexpr uint32_t link_hz() const noexcept { return hdr_peak ? pclk_hz + pclk_hz / 4u : pclk_hz; }
+    // Clock of the cable, in characters per second. Ten bits per color need a quarter more as RGB.
+    constexpr uint32_t link_hz() const noexcept { return hdr_peak && !ycc422 ? pclk_hz + pclk_hz / 4u : pclk_hz; }
 };
 
 struct EdidMode {

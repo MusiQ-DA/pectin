@@ -6,7 +6,7 @@
 
 #include "brightness_uconsole.hpp"
 
-#include "dsi_rp1.hpp"
+#include "dsi_uconsole.hpp"
 #include "io_sync.hpp"
 #include "uconsole.hpp"
 #include "vma2_kpi.hpp"
