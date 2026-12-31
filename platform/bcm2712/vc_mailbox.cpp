@@ -352,7 +352,9 @@ HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
     if (!r.temperature || r.temperature>=75000u ||
         __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
     if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
-    if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
+    // The firmware can keep the rate of an earlier hold through a deep sleep.
+    if (id==kClkHevc && (r.maximum!=910000000u || (r.initial.rate!=500000000u && r.initial.rate!=r.maximum)))
+        return HoldResult::initialState;
     // The decoder needs its full rate, the ISP keeps the one it has. Firmware counts
     // a clock as on only after a request for a rate, the state alone is not enough.
     // No disable, zero rate or retry.
