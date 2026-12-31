@@ -27,6 +27,16 @@ put the microSD card into a Mac and install a working build:
 ./tools/uconsole/update-pectin-sd.sh
 ```
 
+## Stay awake at the login screen
+
+On battery, macOS falls asleep a few minutes after it shows the login screen. To keep it awake for an hour there, copy
+`tools/uconsole/login-awake` to the uConsole and run this in the copied folder:
+
+```sh
+sudo ./install.sh          # from the next login screen on
+sudo ./install.sh remove
+```
+
 ## Use the 4G module
 
 Build on the Mac with Xcode, then copy `build/cellular/package` to the uConsole and install it there:
