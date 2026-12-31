@@ -1239,8 +1239,8 @@ A conflict or a failed test opens an issue instead. Resolve it by merging `upstr
 
 The check runs on Linux, because GitHub often has no free Mac. [linux.sh](../tools/uconsole/ci/linux.sh) installs LLVM and
 [stand-ins](../tools/uconsole/ci/apple-compiler) for Apple's compiler commands. Six tests need macOS: `run_bootdev_tests`,
-`run_nvstore_tests`, `run_ethernet_tests`, `run_startup_tests`, `run_usb_device_tests` and `test_boot`. A second job runs
-everything on a Mac when one is free. The result doesn't wait for it, but a failure there opens an issue too.
+`run_nvstore_tests`, `run_ethernet_tests`, `run_startup_tests`, `run_usb_device_tests` and `test_boot`. The workflow
+leaves them out. Run [check.sh](../tools/uconsole/ci/check.sh) on a Mac before you move `uconsole-cm5`.
 
 GitHub runs schedules only from the default branch, and turns them off in a repository without activity for 60 days.
 

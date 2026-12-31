@@ -2,8 +2,8 @@
 # compiles and tests the result, and publishes it as the branch uconsole-next. A person tests
 # that branch on a uConsole before it becomes uconsole-cm5. A failure opens an issue.
 #
-# Linux decides, because GitHub often has no free Mac. A Mac repeats the check when there is one,
-# for the few tests that need macOS. Without a Mac that job is cancelled, and nothing waits for it.
+# Runs on Linux, because GitHub often has no free Mac. The few tests that need macOS are left to
+# the person who tests the branch: tools/uconsole/ci/check.sh runs them on a Mac.
 #
 # Uses no Apple software: it cannot build a bootable image, and publishes source only.
 name: Follow upstream
@@ -74,35 +74,6 @@ jobs:
           tools/uconsole/ci/check.sh "$RUNNER_TEMP/upstream" | tee "$RUNNER_TEMP/result"
           { echo '```'; tail -30 "$RUNNER_TEMP/result"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  macos:
-    needs: check
-    if: needs.check.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    env:
-      UPSTREAM_COMMIT: ${{ needs.check.outputs.upstream }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.port }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Merge, compile and test
-        run: |
-          brew install --quiet llvm lld dtc
-          PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
-          export PATH
-          git fetch --no-tags "$UPSTREAM" main
-          git worktree add --detach "$RUNNER_TEMP/upstream" "$UPSTREAM_COMMIT"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge --no-edit "$UPSTREAM_COMMIT"
-          set -o pipefail
-          tools/uconsole/ci/check.sh "$RUNNER_TEMP/upstream" | tee "$RUNNER_TEMP/result"
-          { echo '```'; tail -30 "$RUNNER_TEMP/result"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
   # Repeats the same merge of the same commits. Runs none of the code.
   publish:
     needs: check
@@ -128,7 +99,7 @@ jobs:
           git push --force origin "HEAD:refs/heads/$NEXT"
 
   report:
-    needs: [check, macos, publish]
+    needs: [check, publish]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
