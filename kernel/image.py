@@ -127,6 +127,24 @@ panic_log_done:
 """
 
 
+def keep_suspend_trace(pram_reg, size, trace):
+    """Stage 1: move the record of the last suspend to RAM from the last page of /pram to trace, and
+    leave its address in /pram behind it. See platform/bcm2712/suspend_trace.h."""
+    if pram_reg % 4 or size % 4096 or trace % 4096:
+        raise ValueError("Unaligned suspend record")
+    copy = "".join(f"    ldp     w11, w12, [x13, #{at}]\n    stp     w11, w12, [x9, #{at}]\n" for at in (0, 8, 16))
+    return f"""
+    ldr     x9, ={pram_reg:#x}
+    ldp     w13, w10, [x9]
+    orr     x13, x13, x10, lsl #32
+    ldr     x9, ={size - 4096:#x}
+    add     x13, x13, x9
+    ldr     x9, ={trace:#x}
+{copy}    str     wzr, [x13]
+    str     x13, [x9, #0x40]
+"""
+
+
 class ImageLayout:
     """Plan payload offsets before assembling the prefix that refers to them."""
 

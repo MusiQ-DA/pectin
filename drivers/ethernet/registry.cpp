@@ -185,7 +185,7 @@ void set_eth_medium_dict(void *service) noexcept {
 }
 } // namespace
 
-bool register_timesync_stub() noexcept {
+[[gnu::cold, clang::minsize]] bool register_timesync_stub() noexcept {
     register_timesync_ethernet_stub(rp1::provider());
     return g_eth_stub_ok;
 }

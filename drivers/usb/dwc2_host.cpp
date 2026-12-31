@@ -28,10 +28,14 @@
 #include "dwc2_host.hpp"
 
 #include "dwc2.hpp"
+#include "restore.hpp"
 #include "io_sync.hpp"
+#include "power_plane.hpp"
 #include "keyboard_uconsole.hpp"
 #include "uart_log.hpp"
 #include "uconsole.hpp"
+#include "pwrbtn_bcm2712.hpp"
+#include "suspend_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -63,12 +67,6 @@ struct PipeDescriptors {
     const uint8_t *endpoint;
 };
 
-struct IOPMPowerState {
-    uint64_t version, capabilityFlags, outputPowerCharacter, inputPowerRequirement;
-    uint64_t rest[8];
-};
-static_assert(sizeof(IOPMPowerState) == 0x60u);
-
 extern "C" {
 extern const uint64_t kpi_vtable_AppleUSB20HostController[];
 extern const uint64_t kpi_vtable_AppleUSBHostPort[];
@@ -80,12 +78,7 @@ uint64_t kpi_mach_absolute_time();
 IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(
     task_t, IOOptionBits, uint64_t capacity, uint64_t mask);
 
-void kpi_IOService_PMinit(IOService *);
-void kpi_IOService_joinPMtree(IOService *parent, IOService *child);
-IOService *kpi_IOService_getPMRootDomain();
 uint64_t kpi_IOPMrootDomain_createPMAssertion(void *root, uint64_t type, uint32_t level, IOService *owner, const char *name);
-IOReturn kpi_IOService_registerPowerDriver(IOService *, IOService *, IOPMPowerState *, unsigned long);
-void kpi_IOService_makeUsable(IOService *);
 IOReturn kpi_IOService_changePowerStateTo(IOService *, unsigned long);
 
 void kpi_AppleUSB20HostController_ctor(AppleUSBHostController *, const OSMetaClass *);
@@ -140,6 +133,9 @@ constexpr uint32_t kAppleLow = 0u, kAppleFull = 1u, kAppleHigh = 2u;
 constexpr uint32_t kPortConnected = 0x1000u, kPortEnabled = 0x0800u, kPortHighSpeed = 0x0300u;
 constexpr uint32_t kResetForConnect = 5u;
 constexpr uint32_t kPortPowerOn = 3u;
+/* AppleUSBHostPort::signalInterrupt: the device is gone, whatever the port's status says. */
+constexpr uint32_t kPortDisconnected = 4u;
+constexpr uint64_t kReplugRetryUs = 100000u;
 
 constexpr IOReturn kNotResponding = static_cast<IOReturn>(0xe00002edU);
 constexpr IOReturn kOverrun = static_cast<IOReturn>(0xe00002e8U);
@@ -160,11 +156,7 @@ static_assert(dwc2::kFrameSlots * dwc2::kFrameStride <= kBounce);
 constexpr uint64_t kFramesAhead = 4u, kFramesFresh = 2u;
 constexpr uint64_t kFrameHorizon = 895u; /* the limit of AppleUSBXHCI */
 
-struct Setup {
-    uint8_t type, request;
-    uint16_t value, index, length;
-};
-static_assert(sizeof(Setup) == 8u);
+using usb_restore::Setup;
 
 struct Bus {
     MmioRegion mmio;
@@ -196,6 +188,7 @@ struct Pipe {
     Pid toggle;
     Stage stage;
     bool in, halted, suspended;
+    bool gone;                /* its device lost its address in a sleep of the board */
     int8_t channel;           /* the host channel in use, or -1 */
     uint8_t head, count;
     uint32_t period_us;
@@ -239,6 +232,8 @@ struct State {
     uint32_t bounce_dma;
     Pipe pipes[kPipes];
     Route routes[128];
+    usb_restore::Memory memory; /* how to bring each device back */
+    uint8_t paper[usb_restore::kPaper];
     Pipe *owner[kChannels];
     uint32_t reserved;        /* channels that belong to streams */
     Stream streams[dwc2::kStreams];
@@ -247,6 +242,7 @@ struct State {
     uint32_t finished_head, finished_count;
     uint32_t signalled;       /* also the address the worker sleeps on */
     uint32_t port_changed;
+    uint32_t replug;          /* macOS has to drop the devices from before a sleep */
     uint32_t inputs;          /* interrupt transfers reported so far */
     uint32_t errors;          /* transfer errors reported so far */
     CustomMetaClass provider_meta, controller_meta, port_meta;
@@ -356,8 +352,16 @@ uint32_t request_length(const Pipe &p) noexcept {
                                           : call<uint32_t>(r, kpi::kSlotUsbReqGetIOLength);
 }
 
+/* A control request that succeeded may be needed again after a sleep. */
+void remember(const Pipe &p, const AppleUSBHostRequest *r) noexcept {
+    const uint32_t bytes = p.done < usb_restore::kPaper ? p.done : usb_restore::kPaper;
+    if (bytes) (void)kpi_IOMemoryDescriptor_readBytes(buffer_of(r), 0u, g->paper, bytes);
+    g->memory.saw(p.target.address, *setup_of(r), g->paper, p.done);
+}
+
 void finish(Pipe &p, IOReturn status) noexcept {
     auto *r = p.queue[p.head];
+    if (status == kIOReturnSuccess && p.target.type == Type::Control && p.target.address) remember(p, r);
     p.head = static_cast<uint8_t>((p.head + 1u) % kQueue);
     --p.count;
     const uint32_t bytes = p.done;
@@ -465,7 +469,7 @@ void settle(unsigned channel) noexcept {
         if (g->errors < 8u) {
             ++g->errors;
             trace("usb: transfer error", (static_cast<uint32_t>(p.target.address) << 8) | p.target.endpoint,
-                  static_cast<uint32_t>(result.status));
+                  static_cast<uint32_t>(result.status) << 24 | (result.completing ? 1u << 16 : 0u) | result.why);
         }
         return finish(p, kNotResponding);
     }
@@ -712,16 +716,20 @@ void stop_stream(Stream &s) noexcept {
     g->host.dropStream(index);
 }
 
+void fail_stream(Stream &s, IOReturn status, uint64_t time) noexcept {
+    while (s.pipe->count) {
+        const uint32_t count = count_of(s.pipe->queue[s.pipe->head]);
+        while (s.transaction < count) report(s, status, 0u, time);
+        finish_stream(s, status);
+    }
+    s.free_from = 0u;
+}
+
 void abort_stream(Stream &s, IOReturn status) noexcept {
     const Moment now = moment();
     harvest(s, now);
     stop_stream(s);
-    while (s.pipe->count) {
-        const uint32_t count = count_of(s.pipe->queue[s.pipe->head]);
-        while (s.transaction < count) report(s, status, 0u, now.time);
-        finish_stream(s, status);
-    }
-    s.free_from = 0u;
+    fail_stream(s, status, now.time);
 }
 
 void run_streams() noexcept {
@@ -817,6 +825,12 @@ void worker(void *) noexcept {
             next = schedule();
         }
         flush();
+        if (__atomic_load_n(&g->replug, __ATOMIC_ACQUIRE) && g->port) {
+            /* The port ignores this until its controller is awake too. */
+            kpi_AppleUSBHostPort_signalInterrupt(g->port, 0u);
+            const uint64_t retry = now_usec() + kReplugRetryUs;
+            if (next > retry) next = retry;
+        }
         if (__atomic_exchange_n(&g->port_changed, 0u, __ATOMIC_SEQ_CST) && g->port)
             kpi_AppleUSBHostPort_signalInterrupt(g->port, 0u);
 
@@ -857,6 +871,10 @@ void port_interrupt(AppleUSBHostPort *self, IOInterruptEventSource *source, int 
             return;
         }
         g->port_held = true;
+    }
+    if (__atomic_exchange_n(&g->replug, 0u, __ATOMIC_ACQ_REL)) {
+        tail(self).announced = 0u;
+        kpi_AppleUSBHostPort_signalInterrupt(self, kPortDisconnected);
     }
     kpi_AppleUSBHostPort_interruptOccurred(self, source, count);
 
@@ -928,6 +946,7 @@ IOReturn set_route(AppleUSBHostController *, uint16_t address, uint32_t speed, u
         }
     }
     g->routes[address] = route;
+    if (address) g->memory.attach(static_cast<uint8_t>(address), static_cast<uint8_t>(hub), static_cast<uint8_t>(port), route.speed);
     if (address) trace("usb: device", address, (speed << 16) | (route.hub << 8) | route.port);
     return kIOReturnSuccess;
 }
@@ -1030,6 +1049,7 @@ IOReturn io(AppleUSBHostController *, AppleUSBHostRequest *request) noexcept {
         platform::ScopedIoLock held(g->lock);
         Pipe *p = find(call<const IOUSBHostPipe *>(request, kpi::kSlotUsbReqGetPipe));
         if (!p) refused = kIOReturnNoDevice;
+        else if (p->gone) refused = kNotResponding;
         else if (p->target.type == Type::Control && !setup_of(request)) refused = kIOReturnBadArgument;
         else if (p->count == kQueue) refused = kIOReturnBusy;
         else if (Stream *s = stream_of(*p)) {
@@ -1322,16 +1342,10 @@ IOService *make_provider() noexcept {
     kpi_IORegistryEntry_setPropU64(provider, "AAPL,current-extra", 500u, 32u);
     kpi_IORegistryEntry_setPropU64(provider, "AAPL,max-port-current-in-sleep", 500u, 32u);
 
-    /* The controller only powers on below a provider that supplies power. */
-    static constexpr IOPMPowerState states[2] = {
-        {1u, 0u, 0u, 0u, {}},
-        {1u, 0x8002u, 2u, 2u, {}},
-    };
-    kpi_IOService_PMinit(provider);
-    IOService *root = kpi_IOService_getPMRootDomain();
-    kpi_IOService_joinPMtree(root ? root : platform, provider);
-    (void)kpi_IOService_registerPowerDriver(provider, provider, const_cast<IOPMPowerState *>(states), 2u);
-    kpi_IOService_makeUsable(provider);
+    /* The controller only powers on below a provider that supplies power. This one needs none from the
+     * system (inputPowerRequirement 0), so macOS leaves it on in sleep. restart() deals
+     * with a sleep that took the power anyway. */
+    (void)power::join(provider, true);
     (void)kpi_IOService_changePowerStateTo(provider, 1u);
     kpi_IOService_registerService(provider, 0u);
     return provider;
@@ -1350,6 +1364,189 @@ bool start_controller(IOService *provider) noexcept {
     kpi_IORegistryEntry_setName(reinterpret_cast<IOService *>(controller), "PectinDWC2Controller", nullptr);
     kpi_AppleUSBHostController_registerService(controller, 0u);
     return true;
+}
+
+bool present(uint8_t address) noexcept {
+    for (const auto &p : g->pipes)
+        if (p.pipe && !p.gone && p.target.address == address) return true;
+    return false;
+}
+
+/* Every drive can be brought back after a loss of power. If not, the sleep has to leave the power on. */
+bool drives_survive() noexcept {
+    platform::ScopedIoLock held(g->lock);
+    for (const auto &p : g->pipes) {
+        const uint8_t address = p.target.address;
+        if (!p.pipe || p.gone || !address) continue;
+        const auto *d = g->memory.find(address);
+        if (d && (!d->storage || g->memory.sure(address))) continue;
+        trace("usb: a device needs its power in sleep", address, d ? d->foreign << 1 | !d->serial : 0xffu);
+        return false;
+    }
+    return true;
+}
+
+/* One control request, start to end, while nothing else runs. The caller holds lock and has the channel. */
+struct Wire {
+    unsigned channel;
+
+    uint8_t *paper() const noexcept { return g->paper; }
+    void sleep_ms(uint32_t ms) const noexcept { kpi_IOSleep(ms); }
+    uint64_t now_ms() const noexcept { return now_usec() / 1000u; }
+
+    bool stage(dwc2::Transfer &t, dwc2::Result &result, uint64_t deadline) const noexcept {
+        t.dma = g->bounce_dma + channel * kBounce;
+        for (;;) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            {
+                Spin held;
+                if (!g->host.start(channel, t)) return false;
+            }
+            for (unsigned spins = 0u;; ++spins) {
+                bool idle;
+                {
+                    Spin held;
+                    idle = g->host.idle(channel);
+                    if (idle) result = g->host.result(channel);
+                    else if (now_usec() >= deadline) g->host.drop(channel);
+                }
+                if (idle) break;
+                if (now_usec() >= deadline) return false;
+                if (spins < 50u) udelay(10u);
+                else kpi_IOSleep(1u);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (result.status != Status::Nak) return result.status == Status::Done;
+            if (now_usec() >= deadline) return false;
+            kpi_IOSleep(1u);
+        }
+    }
+
+    bool control(uint8_t address, const usb_restore::Device &d, const Setup &s, uint8_t *data,
+                 uint32_t &actual) const noexcept {
+        const Route &route = g->routes[d.address];
+        const uint64_t deadline = now_usec() + 500000u;
+        uint8_t *bounce = g->bounce + channel * kBounce;
+        const bool in = (s.type & 0x80u) != 0u;
+        if (s.length > usb_restore::kPaper) return false;
+        dwc2::Transfer t;
+        dwc2::Result result;
+        t.target = {address, 0u, d.packet, d.speed, Type::Control, route.hub, route.port};
+        t.pid = Pid::Setup;
+        t.length = sizeof(Setup);
+        mem_copy(bounce, &s, sizeof(Setup));
+        if (!stage(t, result, deadline)) return false;
+        actual = 0u;
+        t.pid = Pid::Data1;
+        t.in = in;
+        while (actual < s.length) {
+            const uint32_t left = s.length - actual;
+            t.length = left;
+            if (!in) mem_copy(bounce, data + actual, left);
+            if (!stage(t, result, deadline) || result.actual > left) return false;
+            if (in) mem_copy(data + actual, bounce, result.actual);
+            actual += result.actual;
+            t.pid = result.next;
+            if (result.actual < left) break; /* a short packet ends the data */
+        }
+        t.in = !(in && s.length);
+        t.pid = Pid::Data1;
+        t.length = 0u;
+        return stage(t, result, deadline);
+    }
+};
+
+/* What a request had moved so far is lost with the power. */
+void begin_again(Pipe &p) noexcept {
+    p.channel = -1;
+    p.toggle = Pid::Data0;
+    p.due_us = 0u;
+    if (Stream *s = stream_of(p)) {
+        fail_stream(*s, kNotResponding, kpi_mach_absolute_time());
+        Spin held;
+        (void)g->host.openStream(index_of(*s), s->channel, p.target, p.in, g->bounce_dma + s->channel * kBounce);
+    } else if (p.target.type == Type::Control) {
+        p.done = 0u;
+        p.stage = Stage::Setup;
+    } else if (p.target.type == Type::Bulk || p.done) {
+        while (p.count) finish(p, kNotResponding); /* the drive has forgotten the command it belongs to */
+    }
+}
+
+void give_up(Pipe &p) noexcept {
+    p.gone = true;
+    p.channel = -1;
+    if (Stream *s = stream_of(p)) fail_stream(*s, kNotResponding, kpi_mach_absolute_time());
+    else while (p.count) finish(p, kNotResponding);
+}
+
+/* The board's sleep took the power from the controller, the hub and everything behind it, and no device has its
+ * address any more. Give each the address and settings from before, so that macOS goes on with it, see restore.hpp.
+ * What does not come back looks unplugged to macOS. */
+void restart() noexcept {
+    power::Doing step(power::usb);
+    const uint64_t begin = now_usec();
+    uint32_t status = 0u, state = 0u, back = 0u, lost = 0u;
+    (void)mbox::set_usb_power(true, status, state);
+    power::note(0x21u);
+    bool ready;
+    {
+        platform::ScopedIoLock held(g->lock);
+        {
+            Spin spin;
+            g->host.disableInterrupts();
+        }
+        /* No transfer runs during a reset, and the handler is off: no spin lock. */
+        ready = g->host.reset();
+        power::note(0x22u);
+        for (auto &owner : g->owner) owner = nullptr;
+        for (auto &d : g->memory)
+            if (d.address && !present(d.address)) g->memory.detach(d.address);
+        for (const auto &p : g->pipes)
+            if (p.pipe && p.target.type == Type::Control)
+                if (auto *d = p.target.address ? g->memory.find(p.target.address) : nullptr)
+                    d->packet = static_cast<uint8_t>(p.target.max_packet);
+
+        unsigned channel = 0u;
+        while (channel < kChannels && g->reserved & (1u << channel)) ++channel;
+        Wire wire{channel};
+        usb_restore::Restorer restorer(g->memory, wire);
+        for (unsigned i = 0u; ready && i < 50u && !g->host.connected(); ++i) kpi_IOSleep(10u);
+        if (ready) kpi_IOSleep(100u); /* USB 2.0, 7.1.7.3: the connection settles */
+        bool whole = ready && channel < kChannels && g->host.resetPort() && g->host.portSpeed() == Speed::High;
+        if (ready) {
+            Spin spin;
+            g->host.enableInterrupts();
+        }
+        if (whole) {
+            kpi_IOSleep(10u);
+            whole = restorer.run();
+        }
+        power::note(0x24u);
+        for (auto &p : g->pipes) {
+            if (!p.pipe || p.gone) continue;
+            const bool good = whole && restorer.back(p.target.address);
+            if (p.target.type == Type::Control) ++(good ? back : lost);
+            if (good) begin_again(p);
+            else give_up(p);
+        }
+        if (!whole) __atomic_store_n(&g->replug, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g->port_changed, 0u, __ATOMIC_RELEASE);
+    }
+    power::note(0x23u);
+    kick();
+    klog("[pectin:usb] wake: DWC2 %s in %llu ms, %u devices restored, %u lost\n", ready ? "back" : "NOT back",
+         static_cast<unsigned long long>((now_usec() - begin) / 1000u), back, lost);
+}
+
+/* The first message of a sleep and the first after it, before macOS turns off or on a device. */
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    const auto event = power::event(type, argument);
+    if (event == power::Event::falls_asleep) suspend::can_resume(suspend::usb, drives_survive());
+    if (event != power::Event::wakes) return kIOReturnSuccess;
+    if (!power::lost_power() && g->host.enabled()) klog("[pectin:usb] wake: devices kept\n");
+    else restart();
+    return kIOReturnSuccess;
 }
 
 /* Returns the step that failed, or 0. */
@@ -1373,11 +1570,12 @@ uint32_t bring_up() noexcept {
     uconsole::use_kernel_input();
     auto *provider = make_provider();
     if (!provider) return 9u;
-    return start_controller(provider) ? 0u : 10u;
+    if (!start_controller(provider)) return 10u;
+    return kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ? 0u : 11u;
 }
 
-/* The keyboard behind this controller and the power key on the AXP228 cannot end a sleep of the
- * board, and RP1's USB controllers would let it begin. Keep the system running with the display off. */
+/* The keyboard behind this controller cannot end a sleep of the board, and RP1's USB controllers would
+ * let one begin. Without the power key, keep the system running with the display off. */
 void stay_awake() noexcept {
     constexpr uint64_t kCpuAssertion = 1u; /* kIOPMDriverAssertionCPUBit, IOPM.h */
     constexpr uint32_t kLevelOn = 255u;    /* kIOPMDriverAssertionLevelOn */
@@ -1388,7 +1586,7 @@ void stay_awake() noexcept {
 }
 
 void start(void *) noexcept {
-    stay_awake();
+    if (!pwrbtn::ends_sleep()) stay_awake();
     const uint32_t failed = bring_up();
     trace("usb: started", failed, g->bounce_dma);
 }

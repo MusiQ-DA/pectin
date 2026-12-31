@@ -157,7 +157,15 @@ void set_blanked(bool blanked) noexcept {
     if (!g.lock) return;
     platform::ScopedIoLock held(g.lock);
     adopt_level();
-    g.level.blanked = blanked;
+    __atomic_store_n(&g.level.blanked, blanked, __ATOMIC_RELAXED);
+    apply();
+}
+
+bool blanked() noexcept { return __atomic_load_n(&g.level.blanked, __ATOMIC_RELAXED); }
+
+void panel_woke() noexcept {
+    if (!g.lock) return;
+    platform::ScopedIoLock held(g.lock);
     apply();
 }
 

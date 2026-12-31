@@ -105,7 +105,7 @@ void set_number(OSDictionary *d, const char *key, int64_t value) noexcept {
 bool send(const Report &r) noexcept {
     const Callback callback = __atomic_load_n(&g.callback, __ATOMIC_ACQUIRE);
     if (!callback) return false;
-    OSDictionary *d = kpi_OSDictionary_withCapacity(9u);
+    OSDictionary *d = kpi_OSDictionary_withCapacity(10u);
     if (!d) return false;
     set_bool(d, "BatteryInstalled", r.installed);
     set_bool(d, "ExternalConnected", r.external);
@@ -116,6 +116,7 @@ bool send(const Report &r) noexcept {
         /* The fuel gauge reports a percentage, not mAh. */
         set_number(d, "MaxCapacity", 100);
         set_number(d, "CurrentCapacity", r.percent);
+        set_number(d, "TimeRemaining", kTimeUnknown);
     }
     if (r.has_electrical) {
         set_number(d, "Voltage", r.voltage_mv);

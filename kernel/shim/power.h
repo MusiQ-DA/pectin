@@ -2,16 +2,19 @@
 #include <stdint.h>
 
 // Values from TF-A include/lib/psci/psci.h. Firmware starts the CPUs, powers
-// the board off and restarts it. This shim itself turns CPUs off and suspends,
-// because TF-A cannot suspend a Raspberry Pi 5.
+// the board off and restarts it. This shim itself turns CPUs off and suspends.
+// Firmware does both for a suspend to RAM, which a driver has to allow first.
 #define CPU_OFF          0x84000002ULL
 #define CPU_ON64         0xc4000003ULL
+#define AFFINITY_INFO64  0xc4000004ULL
 #define SYSTEM_OFF       0x84000008ULL
 #define SYSTEM_RESET     0x84000009ULL
 #define SYSTEM_SUSPEND64 0xc400000eULL
+#define PSCI_FEATURES    0x8400000aULL
 
 #define PSCI_DENIED     ((uint64_t)-3)
 #define PSCI_ALREADY_ON ((uint64_t)-4)
+#define AFFINITY_OFF     1ULL
 
 enum action { Reply, Wake, Park, Suspend, PowerDown, Unknown };
 struct power_call {

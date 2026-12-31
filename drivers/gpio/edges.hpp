@@ -26,6 +26,10 @@ inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
         if ((edges&RP1Falling) && record.falling!=UINT32_MAX) ++record.falling;
         if (edges) kpi_thread_wakeup_prim(&record,false,kThreadAwakened);
     }
+    if (b.boardHandler && b.bank.interrupting(b.boardPin)) {
+        b.bank.silence(b.boardPin);
+        b.boardHandler();
+    }
     b.irq.acknowledge(0);
     kpi_IOSimpleLockUnlock(b.edgeLock);
 }

@@ -238,6 +238,9 @@ void test_axp_decode() {
     assert(axp228::batteryVoltageUv(0xea, 0x01) == 0xea1u * 1100u);
     assert(axp228::currentUa(0x86, 0x0a) == 0x86au * 1000u);
 
+    static_assert(axp228::kRegIrq6En - axp228::kRegIrq1En == 5 && axp228::kRegIrq6State - axp228::kRegIrq1State == 5);
+    static_assert(axp228::kIrqEnable[axp228::kRegIrq3En - axp228::kRegIrq1En] == 0x03u &&
+                  axp228::kIrqEnable[axp228::kRegIrq5En - axp228::kRegIrq1En] == 0x60u);
     const auto pek = axp228::decodePek(axp228::kIrqPekShort, axp228::kIrqPekFalling | axp228::kIrqPekRising);
     assert(pek.press && pek.release && pek.short_press && !pek.long_press);
     assert(axp228::kIrq3Pek == 0x03 && axp228::kIrq5Pek == 0x60);

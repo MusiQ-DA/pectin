@@ -88,6 +88,7 @@ SOURCES = [
     "fan_rp1.cpp",
     "pwrbtn_bcm2712.cpp",
     "watchdog_service.cpp",
+    "suspend_bcm2712.cpp",
     "smc_pi5.cpp",
     "battery_uconsole.cpp",
     "brightness_uconsole.cpp",
@@ -369,18 +370,21 @@ def main() -> None:
         f"-I{here}", *[f"-I{d}" for d in source_dirs],
         f"-I{build}",
     ]
-    # Fit the drivers in the fixed image budget. Header and discovery code
-    # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
+    # Fit the drivers in the fixed image budget. Header and discovery code use -Oz. The V3D queue and
+    # service, the display and the SD card use -Os: their hardware does the work, and a command to an SD
+    # card takes far longer than the code around it. NVMe keeps -O2.
     compact = {
         "header.cpp", "uconsole.cpp", "dsi_rp1.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp", "dwc2_host.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp", "rp1_audio_iokit.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
-        "battery_uconsole.cpp", "brightness_uconsole.cpp",
-        "keystore_identity.cpp", "nvstore_ean.cpp",
+        "battery_uconsole.cpp", "brightness_uconsole.cpp", "keyboard_uconsole.cpp", "suspend_bcm2712.cpp",
+        "panic_log.cpp", "watchdog_service.cpp", "cpu_report.cpp", "act_led.cpp", "wifi_native_boot.cpp",
+        "keystore_identity.cpp", "nvstore_ean.cpp", "watchdog.cpp", "power_supply.cpp", "root_search.cpp",
+        "cyw43455_firmware.cpp", "wifi_native_registry.cpp", "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
     }
     size_opt_sources = {
-        "v3d_service.cpp", "v3d71_hw.cpp",
+        "v3d_service.cpp", "v3d71_hw.cpp", "display_bcm2712.cpp", "sdhci_bcm2712.cpp", "usb_device.cpp",
         "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",

@@ -27,6 +27,7 @@
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "smc_pi5.hpp"
+#include "suspend_bcm2712.hpp"
 #include "sysinfo_pi5.hpp"
 #include "usb_device.hpp"
 #include "v3d71_hw.hpp"
@@ -154,6 +155,7 @@ void report_media(const char *name, bool selected) {
 void finish_search(bool selected) {
     if (selected) {
         rtc::resume_start();
+        suspend::report();  // before the power button, which shows it in test builds
         pwrbtn::start();
         smc::start();
         battery::start();

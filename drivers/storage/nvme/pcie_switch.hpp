@@ -80,7 +80,7 @@ struct Tree {
         drives[count++] = at;
     }
 
-    void bridge(Location at) noexcept {
+    [[gnu::cold, clang::minsize]] void bridge(Location at) noexcept {
         if (last_bus == max_bus) return;
         const uint8_t secondary = ++last_bus;
         const uint32_t numbers = at.bus | uint32_t(secondary) << 8;

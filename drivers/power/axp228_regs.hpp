@@ -107,6 +107,10 @@ inline constexpr uint8_t kIrqPekLong = 1u << 0;  /* IRQ3 state (0x4a) */
 inline constexpr uint8_t kIrq3Pek = kIrqPekShort | kIrqPekLong;
 inline constexpr uint8_t kIrq5Pek = kIrqPekFalling | kIrqPekRising;
 
+/* IRQ1 to IRQ6 enable (0x40-0x45). Only the power key may pull the interrupt line low: nothing would
+ * clear the others, and the line would stay low for good. */
+inline constexpr uint8_t kIrqEnable[6] = {0u, 0u, kIrq3Pek, 0u, kIrq5Pek, 0u};
+
 /* ---- Regulator output enable bits --------------------------------------- */
 namespace out1 {
 inline constexpr uint8_t kDc5Ldo = 1u << 0;

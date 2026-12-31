@@ -20,6 +20,7 @@
 #include "block_io.hpp"
 #include "request.hpp"
 #include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 #include "media.hpp"
 #include "rp1_msi.hpp"
 
@@ -131,9 +132,15 @@ struct HostMemory {
     }
 };
 
+// The reset controller and MIP1 of BCM2712. They stay mapped, so that a wake needs no memory.
+MmioRegion g_bridge_reset, g_mip;
+
 // How long a command may take before the drive counts as stopped. Apple's NVMe driver gives external
 // drives as long: an SSD that tidies up its flash can pause for seconds.
 inline constexpr uint64_t kIoTimeoutMs = 25000u;
+// Falling asleep must end before the watchdog takes it for stuck (power::stuck).
+inline constexpr uint64_t kDrainMs = 10000u;
+inline constexpr uint32_t kSleepShutdownMs = 10000u;
 
 /* Kernel mapping of a block request's buffer for ARM64 cache maintenance.
  * Map the descriptor once per request, not once per controller transfer:
@@ -173,12 +180,50 @@ struct Request {
     uint32_t pending;     /* commands at the drive, plus one while the sender may add more */
     bool sender_waiting;  /* for pending to fall below kRequestDepth */
     bool background;
+    bool before_sleep;    /* the flush that a sleep sends while the others wait */
     bool failed;
     bool is_write;
     uint64_t bytes;
     uint64_t good;        /* bytes before the first command that failed */
     BufferMapping mapping;
     IOStorageCompletion completion;
+};
+
+struct Config {
+    MmioRegion &rc;
+
+    void select(pci::Location at) noexcept {
+        rc.wr32(platform::kPcieExtCfgIndex, uint32_t(at.bus) << 20 | uint32_t(at.device) << 15);
+        platform::dsb_sy();
+    }
+
+    uint32_t read(pci::Location at, uint16_t offset) noexcept {
+        select(at);
+        return rc.rd32(platform::kPcieExtCfgData + (offset & 0xFFCu));
+    }
+
+    void write(pci::Location at, uint16_t offset, uint32_t value) noexcept {
+        select(at);
+        rc.wr32(platform::kPcieExtCfgData + (offset & 0xFFCu), value);
+        platform::dsb_sy();
+    }
+
+    void sleep(uint32_t ms) noexcept { kpi_IOSleep(ms); }
+};
+
+// The drive's MSI-X table, if it is where the driver can reach it.
+struct Messages {
+    uint16_t capability;
+    uint32_t header, table;   // the table's offset in BAR0
+
+    bool find(Config &config, pci::Location where) noexcept {
+        capability = pci::capability(config, where, pci::msix);
+        if (!capability) return false;
+        header = config.read(where, capability);
+        const uint32_t at = config.read(where, capability + 4);
+        table = at & ~7u;
+        return (at & 7u) == 0 && table <= 0x10000u - 16u;   // in BAR0, inside the mapping
+    }
 };
 
 struct NvmeDriver {
@@ -202,6 +247,7 @@ struct NvmeDriver {
     // The rest up to rc is guarded by irq_lock.
     bool online;          /* takes requests. Read without the lock to refuse early */
     bool io_online;       /* io_q is live and safe for ISR reaping */
+    bool asleep;          /* new requests wait. Then the drive is off, until the wake */
     bool resetting;
     bool needs_reset;     /* an admin command timed out or the controller reports a fatal error */
     bool admin_waiting;
@@ -216,6 +262,11 @@ struct NvmeDriver {
     bool trim_busy;       /* kAuxPage is in use (lock) */
     MmioRegion rc;
     pci::Location where;
+    uint32_t bus_address;  /* of BAR0, or 0 if a restarted link would not lead there */
+    bool saved;            /* the sleep wrote everything to the flash, and the drive is off */
+    Messages messages;
+    uint16_t express;      /* offset of the capability with drive_controls */
+    uint16_t port_controls[3], drive_controls[3];   /* kExpressControls before the sleep */
     IOService *irq_nub;
     bool has_threads;
     MmioRegion bar0;
@@ -307,28 +358,6 @@ void format_nvme_rev(uint32_t vs, char out[16]) noexcept {
     }
     *p = '\0';
 }
-
-struct Config {
-    MmioRegion &rc;
-
-    void select(pci::Location at) noexcept {
-        rc.wr32(platform::kPcieExtCfgIndex, uint32_t(at.bus) << 20 | uint32_t(at.device) << 15);
-        platform::dsb_sy();
-    }
-
-    uint32_t read(pci::Location at, uint16_t offset) noexcept {
-        select(at);
-        return rc.rd32(platform::kPcieExtCfgData + (offset & 0xFFCu));
-    }
-
-    void write(pci::Location at, uint16_t offset, uint32_t value) noexcept {
-        select(at);
-        rc.wr32(platform::kPcieExtCfgData + (offset & 0xFFCu), value);
-        platform::dsb_sy();
-    }
-
-    void sleep(uint32_t ms) noexcept { kpi_IOSleep(ms); }
-};
 
 struct QueuePort {
     NvmeDriver &driver;
@@ -556,7 +585,7 @@ void free_slot_locked(NvmeDriver &d, uint32_t index) noexcept {
     d.io_slots[index].request = nullptr;
     d.slot_mask &= ~(1u << index);
     if (d.slot_waiters) wake_one(&d.slot_waiters);
-    if (!d.slot_mask && !d.online) wake_all(&d.slot_mask);
+    if (!d.slot_mask && (!d.online || d.asleep)) wake_all(&d.slot_mask);
 }
 
 void fail_locked(Request &r, uint64_t offset) noexcept {
@@ -647,31 +676,39 @@ int64_t el2_spi_relay(uint32_t intid) noexcept {
     return static_cast<int64_t>(x0);
 }
 
+// MIP1 vector: edge-triggered for the host, kept from the VPU.
+bool open_message_route(NvmeDriver &d) noexcept {
+    namespace msi = rp1::msi;
+    if (!g_mip.valid() && !g_mip.map(msi::mip1Base, msi::mipSize)) return false;
+    const uint32_t bit = 1u << msi::nvmeVector;
+    g_mip.wr32(msi::mip0::vpuMask, g_mip.rd32(msi::mip0::vpuMask) | bit);
+    g_mip.wr32(msi::mip0::hostConfig, g_mip.rd32(msi::mip0::hostConfig) | bit);
+    g_mip.wr32(msi::mip0::hostMask, g_mip.rd32(msi::mip0::hostMask) & ~bit);
+    if (msi::map_message_window(d.rc, msi::mip1Base)) return true;
+    constexpr platform::pcie::Window page{7, msi::messageAddress, msi::mip1Base, 12};
+    // Otherwise the firmware left a different window there.
+    return (d.rc.rd32(page.remap()) & ~0xFFFu) == uint32_t(msi::mip1Base) && (d.rc.rd32(page.remap()) & 1u);
+}
+
+bool send_messages(NvmeDriver &d, Config &config) noexcept {
+    namespace msi = rp1::msi;
+    const auto &messages = d.messages;
+    d.bar0.wr32(messages.table + 0, uint32_t(msi::messageAddress));
+    d.bar0.wr32(messages.table + 4, uint32_t(msi::messageAddress >> 32));
+    d.bar0.wr32(messages.table + 8, msi::nvmeVector);
+    d.bar0.wr32(messages.table + 12, 0);   // unmasked
+    constexpr uint32_t enable = 1u << 31, function_mask = 1u << 30;
+    config.write(d.where, messages.capability, (messages.header | enable) & ~function_mask);
+    return (config.read(d.where, messages.capability) & (enable | function_mask)) == enable;
+}
+
 // Give the drive one MSI-X vector through MIP1, as Raspberry Pi OS does and as Apple's
 // NVMe driver uses MSI-X. The admin and I/O queues share it, one command at a time.
 bool setup_msix(NvmeDriver &d) noexcept {
     namespace msi = rp1::msi;
     if (!bootdev::pcie1_msi()) return false;
     Config config{d.rc};
-    const uint16_t cap = pci::capability(config, d.where, pci::msix);
-    if (!cap) return false;
-    const uint32_t header = config.read(d.where, cap);
-    const uint32_t table = config.read(d.where, cap + 4);
-    const uint32_t entry = table & ~7u;
-    if ((table & 7u) != 0 || entry > 0x10000u - 16u) return false;   // in BAR0, inside the mapping
-
-    // MIP1 vector: edge-triggered for the host, kept from the VPU.
-    MmioRegion mip;
-    if (!mip.map(msi::mip1Base, msi::mipSize)) return false;
-    const uint32_t bit = 1u << msi::nvmeVector;
-    mip.wr32(msi::mip0::vpuMask, mip.rd32(msi::mip0::vpuMask) | bit);
-    mip.wr32(msi::mip0::hostConfig, mip.rd32(msi::mip0::hostConfig) | bit);
-    mip.wr32(msi::mip0::hostMask, mip.rd32(msi::mip0::hostMask) & ~bit);
-    if (!msi::map_message_window(d.rc, msi::mip1Base)) {
-        constexpr platform::pcie::Window page{7, msi::messageAddress, msi::mip1Base, 12};
-        if ((d.rc.rd32(page.remap()) & ~0xFFFu) != uint32_t(msi::mip1Base) || !(d.rc.rd32(page.remap()) & 1u))
-            return false;   // the firmware left a different window there
-    }
+    if (!d.messages.find(config, d.where) || !open_message_route(d)) return false;
 
     d.irq_lock = kpi_IOSimpleLockAlloc();
     auto *node = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/nvme-msi");
@@ -688,14 +725,7 @@ bool setup_msix(NvmeDriver &d) noexcept {
         return false;
     }
     d.irq_nub = nub;
-
-    d.bar0.wr32(entry + 0, uint32_t(msi::messageAddress));
-    d.bar0.wr32(entry + 4, uint32_t(msi::messageAddress >> 32));
-    d.bar0.wr32(entry + 8, msi::nvmeVector);
-    d.bar0.wr32(entry + 12, 0);   // unmasked
-    constexpr uint32_t enable = 1u << 31, function_mask = 1u << 30;
-    config.write(d.where, cap, (header | enable) & ~function_mask);
-    return (config.read(d.where, cap) & (enable | function_mask)) == enable;
+    return send_messages(d, config);
 }
 
 bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
@@ -714,6 +744,11 @@ bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
     if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit)) return false;
     driver.needs_reset = false;
     return true;
+}
+
+// A controller reset disables the host memory buffer. Return the same one.
+bool restart_controller(NvmeDriver &d) noexcept {
+    return enable_controller_and_create_ioq(d) && (!d.hmb.count || enable_host_memory(d, true));
 }
 
 // Clear Bus Master Enable. The read back waits until writes the drive already sent have arrived.
@@ -738,8 +773,7 @@ void reset_drive(NvmeDriver &d) noexcept {
     }
     ++d.resets;
     klog("[pectin:nvme] The drive stopped answering; reset #%u\n", d.resets);
-    // A controller reset disables the host memory buffer. Return the same one.
-    const bool ok = enable_controller_and_create_ioq(d) && (!d.hmb.count || enable_host_memory(d, true));
+    const bool ok = restart_controller(d);
     if (!ok) {
         stop_drive_dma(d);
         d.info.online = false;
@@ -838,7 +872,7 @@ void finish_requests(void *self) noexcept {
             r.sender_waiting = false;
             continue;
         }
-        if (!d.resetting && d.slot_mask != 0xFFFFFFFFu) {
+        if (!d.resetting && (!d.asleep || r.before_sleep) && d.slot_mask != 0xFFFFFFFFu) {
             const auto index = static_cast<uint32_t>(__builtin_ctz(~d.slot_mask));
             d.slot_mask |= 1u << index;
             d.io_slots[index].request = &r;
@@ -883,16 +917,22 @@ bool wait_for(NvmeDriver &d, Request &r) noexcept {
     return !r.failed;
 }
 
-bool submit_io_cmd(NvmeDriver &d, const protocol::Command &cmd) noexcept {
+bool submit_io_cmd(NvmeDriver &d, const protocol::Command &cmd, bool before_sleep = false) noexcept {
     Request r{};
     r.pending = 1u;
+    r.before_sleep = before_sleep;
     const int slot = claim_slot(d, r);
     if (slot < 0 || !issue_command(d, slot, cmd, 0u)) return false;
     return wait_for(d, r);
 }
 
+// Admin commands of macOS wait for the wake, like its reads and writes.
+void wait_awake_locked(NvmeDriver &d) noexcept {
+    while (d.asleep) (void)kpi_IOLockSleep(d.lock, &d.asleep, kThreadUnint);
+}
+
 bool sample_health_locked(NvmeDriver &d, uint64_t timeout_us) noexcept {
-    if (d.needs_reset) return false;
+    if (d.needs_reset || d.asleep) return false;
     const uint64_t now = now_usec();
     const bool refresh = now >= d.health.next_us;
     if (!d.health.sample(now, d.info.smart, [&]() -> const uint8_t * {
@@ -1128,6 +1168,10 @@ IOReturn start(void *, uint32_t op, uint32_t buffer_offset, uint64_t device_offs
     kpi_ml_set_interrupts_enabled(interrupts);
     g.locked = interrupts;
     if (g.locked) kpi_IOLockLock(d->lock);
+    if (d->asleep) {   // an access to a drive without its link would stop the CPU
+        if (g.locked) kpi_IOLockUnlock(d->lock);
+        return kIOReturnOffline;
+    }
     g.op = op;
     g.offset = buffer_offset;
     g.lba = device_offset / sector;
@@ -1232,6 +1276,7 @@ IOReturn smart_read(void *, uint32_t selector, IOExternalMethodArguments *args,
     const uint8_t *data;
     {
         platform::ScopedIoLock guard(d.lock);
+        wait_awake_locked(d);
         if (!d.online) return kIOReturnOffline;
         if (request.read == smart::Read::controller) data = d.controller_id;
         else if (request.read == smart::Read::first_namespace) data = d.namespace_id;
@@ -1314,6 +1359,14 @@ bool publish_smart(NvmeDriver &d, IOService *block) noexcept {
     return true;
 }
 
+bool notify_shutdown(NvmeDriver &d, uint32_t limit_ms) noexcept {
+    set_io_online(d, false);
+    const uint32_t wanted = protocol::shutdown_ms(d.info.rtd3e_us);
+    d.bar0.wr32(protocol::config, protocol::shutdown(d.bar0.rd32(protocol::config)));
+    return platform::wait_us_until(uint64_t(wanted < limit_ms ? wanted : limit_ms) * 1000, 1000,
+                                   [&] { return protocol::shut_down(d.bar0.rd32(protocol::status)); });
+}
+
 // IONVMeController::systemWillShutdown: a normal shutdown notification before
 // power-off or restart, so the drive saves its state and counts no unsafe shutdown.
 void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
@@ -1322,19 +1375,14 @@ void prov_systemWillShutdown(void *self, uint32_t specifier) noexcept {
         bool notify = false;
         {
             IrqLock held(d);
-            notify = d.online;
+            notify = d.online && !d.asleep;
             d.online = false;
             wake_all(&d.slot_waiters);
             while (notify && d.slot_mask) held.sleep(&d.slot_mask);
         }
         platform::ScopedIoLock guard(d.lock);
-        if (notify) {
-            set_io_online(d, false);
-            d.bar0.wr32(protocol::config, protocol::shutdown(d.bar0.rd32(protocol::config)));
-            const bool done = platform::wait_us_until(uint64_t(protocol::shutdown_ms(d.info.rtd3e_us)) * 1000, 1000,
-                                                      [&] { return protocol::shut_down(d.bar0.rd32(protocol::status)); });
-            klog("[pectin:nvme] shutdown notification %s\n", done ? "complete" : "timed out");
-        }
+        if (notify)
+            klog("[pectin:nvme] shutdown notification %s\n", notify_shutdown(d, UINT32_MAX) ? "complete" : "timed out");
     }
     if (power::stopping(specifier)) power::mark_storage_shutdown();
     kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
@@ -1368,6 +1416,8 @@ IOReturn blk_setWriteCacheState(void *, bool enable) noexcept {
     if (!g_nvme || !g_nvme->online) return kIOReturnNotReady;
     if (!g_nvme->info.supports_vwc) return kIOReturnUnsupported;
     platform::ScopedIoLock guard(g_nvme->lock);
+    wait_awake_locked(*g_nvme);
+    if (!g_nvme->online) return kIOReturnNotReady;
     if (!admin_command(*g_nvme, protocol::write_cache(enable), 1000000ULL)) return kIOReturnIOError;
     g_nvme->write_cache = enable;
     return kIOReturnSuccess;
@@ -1503,7 +1553,8 @@ void query_info(ControllerInfo &out) noexcept {
 bool read_temperature_millic(uint32_t *out_millic) noexcept {
     if (!g_nvme) return false;
     platform::ScopedIoLock guard(g_nvme->lock);
-    if (!g_nvme->online || !g_nvme->info.smart.valid || !sample_health_locked(*g_nvme, 500000))
+    if (!g_nvme->online || !g_nvme->info.smart.valid ||
+        (!g_nvme->asleep && !sample_health_locked(*g_nvme, 500000)))
         return false;
     const uint16_t tk = g_nvme->info.smart.temperature_k;
     if (tk <= 273u || tk >= 400u) return false;
@@ -1617,10 +1668,9 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
 
 /* Bring up BCM2712 PCIe1 (0x1000110000) after firmware "NVME off" / cold handoff.
  * Follows Linux drivers/pci/controller/pcie-brcmstb.c (bcm2712_cfg). */
-bool pcie1_bringup_link(MmioRegion &rc) noexcept {
+[[gnu::cold, clang::minsize]] bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     /* 1. Pulse BCM2712 PCIe1 bridge reset (reset-controller@1504318, id=0x2b -> bank 1, bit 11). */
-    MmioRegion rst{};
-    if (rst.map(kBrcmSwInitPagePhys, 0x1000u)) {
+    if (auto &rst = g_bridge_reset; rst.valid() || rst.map(kBrcmSwInitPagePhys, 0x1000u)) {
         const uint32_t bank_off = kBrcmSwInitBaseOff + (kPcie1BridgeResetId >> 5) * 0x18u;
         const uint32_t bit = 1u << (kPcie1BridgeResetId & 0x1Fu);
         rst.wr32(bank_off + 0x00u, bit); /* SW_INIT_SET (assert) */
@@ -1718,6 +1768,211 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     return true;
 }
 
+namespace {
+
+/* Sleep.
+ *
+ * A suspend to RAM takes the power from the link and may take it from the SSD. The driver can't tell
+ * in advance, so both always start anew, also after a sleep that kept the power. macOS sees none of it:
+ * requests that arrive meanwhile wait, and no write is reported as done before the drive has it. */
+
+// Device control, device control 2 and link control in the PCI Express capability: the size of the
+// transfers and the power saving that both ends of the link agreed on.
+constexpr uint16_t kExpressControls[] = {0x08, 0x28, 0x10};
+constexpr uint32_t kPortExpress = 0xACu;
+constexpr uint16_t kLinkActions = 3u << 4;   // link control: disable and retrain
+
+[[gnu::cold, clang::minsize]] void save_controls(NvmeDriver &d) noexcept {
+    Config config{d.rc};
+    const uint16_t cap = d.express = pci::capability(config, d.where, pci::express);
+    for (unsigned i = 0; i < 3; ++i) {
+        d.port_controls[i] = static_cast<uint16_t>(d.rc.rd32(kPortExpress + kExpressControls[i]));
+        d.drive_controls[i] = cap ? static_cast<uint16_t>(config.read(d.where, cap + kExpressControls[i])) : 0u;
+    }
+    d.port_controls[2] &= ~kLinkActions;
+    d.drive_controls[2] &= ~kLinkActions;
+}
+
+// The upper halves are status, where a zero changes nothing. The port goes first, as it may get longer packets.
+[[gnu::cold, clang::minsize]] void restore_controls(NvmeDriver &d, Config &config) noexcept {
+    if (!d.express) return;
+    for (unsigned i = 0; i < 3; ++i) {
+        d.rc.wr32(kPortExpress + kExpressControls[i], d.port_controls[i]);
+        config.write(d.where, d.express + kExpressControls[i], d.drive_controls[i]);
+    }
+}
+
+// Reset the drive and turn the link off. Works without a link too, unlike an access to the drive's registers.
+[[gnu::cold, clang::minsize]] void close_link(MmioRegion &rc) noexcept {
+    rc.wr32(kPcieMiscPcieCtrl, rc.rd32(kPcieMiscPcieCtrl) & ~0x4u);
+    rc.wr32(kPcieHardDebug, rc.rd32(kPcieHardDebug) | 1u << 27);
+    platform::dsb_sy();
+}
+
+[[gnu::cold, clang::minsize]] void number_buses(MmioRegion &rc, pci::Tree<Config> &tree) noexcept {
+    rc.wr32(platform::kPcieBusNumbers, 0x00FF0100u);
+    tree.bridge({1, 0});
+    rc.wr32(platform::kPcieBusNumbers, uint32_t(tree.last_bus) << 16 | 0x0100u);
+}
+
+// Give the drive the address back that the driver's mapping leads to.
+[[gnu::cold, clang::minsize]] bool restore_address(NvmeDriver &d, Config &config) noexcept {
+    constexpr pci::Location first{1, 0};
+    pci::Tree<Config> tree{config, kRootMemoryBase, kRootMemoryEnd};
+    const uint32_t id = tree.identify(first, true), drive = d.info.vendor_id | uint32_t(d.info.device_id) << 16;
+    if (id == pci::absent) return false;
+    if (d.where.bus == first.bus) {
+        if (id != drive) return false;
+        config.write(first, pci::bar0, d.bus_address);
+        config.write(first, pci::bar1, 0u);
+    } else {
+        if (config.read(first, pci::class_revision) >> 8 != pci::bridge_class) return false;
+        number_buses(d.rc, tree);
+        bool found = false;
+        for (unsigned i = 0; i < tree.count; ++i)
+            found |= tree.drives[i].bus == d.where.bus && tree.drives[i].device == d.where.device;
+        if (!found || config.read(d.where, pci::identity) != drive) return false;
+    }
+    if ((config.read(d.where, pci::bar0) & ~0xFu) != d.bus_address) return false;
+    restore_controls(d, config);
+    config.write(d.where, pci::command, (config.read(d.where, pci::command) & 0xFFFFu) | pci::memory_and_bus_master);
+    return true;
+}
+
+// Someone may have changed the SSD during the sleep. macOS would write the old disk's data to it.
+[[gnu::cold, clang::minsize]] bool same_drive(NvmeDriver &d) noexcept {
+    const auto dma = platform::phys_to_bcm2712_dma(d.scratch_dma.phys);
+    const auto *now = d.scratch_dma.as<const volatile uint8_t>();
+    const auto equal = [&](const uint8_t *before, unsigned from, unsigned to) noexcept {
+        for (unsigned i = from; i < to; ++i)
+            if (now[i] != before[i]) return false;
+        return true;
+    };
+    const auto read = [&](protocol::Identify target) noexcept {
+        const bool ok = admin_command(d, protocol::identify(target, dma), 2000000ULL);
+        platform::dsb_ld();
+        return ok;
+    };
+    return read(protocol::Identify::controller) && equal(d.controller_id, 4, 64) &&        // serial number and model
+           read(protocol::Identify::first_namespace) && equal(d.namespace_id, 0, 8) &&     // size
+           equal(d.namespace_id, 26, 27) && equal(d.namespace_id, 104, 128);               // format and unique IDs
+}
+
+enum class Start { done, failed, other_drive };
+
+[[gnu::cold, clang::minsize]] Start start_drive(NvmeDriver &d) noexcept {
+    // Resets the bridge first: after a loss of power its registers may not answer before that.
+    if (!pcie1_bringup_link(d.rc)) return Start::failed;
+    Config config{d.rc};
+    if (!restore_address(d, config) || !open_message_route(d) || !send_messages(d, config) ||
+        !restart_controller(d)) return Start::failed;
+    if (!same_drive(d)) return d.needs_reset ? Start::failed : Start::other_drive;
+    // The setting does not outlast a loss of power. macOS flushes in either case.
+    if (d.info.supports_vwc) (void)admin_command(d, protocol::write_cache(d.write_cache), 1000000ULL);
+    return d.needs_reset ? Start::failed : Start::done;
+}
+
+[[gnu::cold, clang::minsize]] bool restart_drive(NvmeDriver &d) noexcept {
+    const uint64_t began = now_usec();
+    // An SSD that lost its power may miss the first training of the link.
+    for (;;) {
+        const Start result = start_drive(d);
+        if (result == Start::done) return true;
+        close_link(d.rc);   // no request may end while a drive can still reach its memory
+        if (result == Start::other_drive) klog("[pectin:nvme] wake: this is not the SSD from before the sleep\n");
+        if (result == Start::other_drive || now_usec() - began >= 5000000ULL) return false;
+    }
+}
+
+[[gnu::cold, clang::minsize]] void end_sleep_locked(NvmeDriver &d, bool online) noexcept {
+    {
+        IrqLock held(d);
+        d.asleep = false;
+        d.io_online = d.online = online;
+        wake_all(&d.slot_waiters);
+    }
+    __atomic_store_n(&d.saved, false, __ATOMIC_RELEASE);
+    d.info.online = online;
+    kpi_IOLockWakeup(d.lock, &d.asleep, false);
+}
+
+// Wait for the commands at the drive. The watchdog may have to reset it meanwhile, so without d.lock.
+[[gnu::cold, clang::minsize]] bool drain(NvmeDriver &d) noexcept {
+    uint64_t now = 0, span = 0;
+    kpi_clock_get_uptime(&now);
+    kpi_nanoseconds_to_absolutetime(kDrainMs * 1000000ULL, &span);
+    const uint64_t deadline = now + span;
+    IrqLock held(d);
+    while (d.slot_mask) {
+        kpi_clock_get_uptime(&now);
+        if (now >= deadline) return false;
+        held.sleep(&d.slot_mask, deadline);
+    }
+    return d.online;
+}
+
+[[gnu::cold, clang::minsize]] void sleep_drive(NvmeDriver &d) noexcept {
+    if (!d.bus_address) {
+        klog("[pectin:nvme] sleep: the drive stays on, the firmware gave it an address outside the driver's window\n");
+        return;
+    }
+    {
+        IrqLock held(d);
+        if (!d.online || d.asleep) return;
+        d.asleep = true;
+    }
+    const bool flushed = drain(d) && submit_io_cmd(d, protocol::flush(), true);
+    platform::ScopedIoLock guard(d.lock);
+    if (!d.asleep) return;
+    bool ready = flushed && d.online && !d.needs_reset;
+    if (ready && d.hmb.enabled) {
+        // The drive takes back what it needs from there before it answers.
+        ready = admin_command(d, protocol::host_memory(0, 0, 0, 0), 5000000ULL);
+        if (ready) d.hmb.enabled = false;
+    }
+    if (!ready) {
+        klog("[pectin:nvme] sleep: the drive did not save its data and stays on\n");
+        end_sleep_locked(d, d.online);
+        return;
+    }
+    save_controls(d);
+    const bool saved = notify_shutdown(d, kSleepShutdownMs);
+    if (!saved) klog("[pectin:nvme] sleep: the shutdown notification timed out\n");
+    stop_drive_dma(d);
+    close_link(d.rc);
+    __atomic_store_n(&d.saved, saved, __ATOMIC_RELEASE);
+}
+
+// The link and the drive start anew after any sleep, since sleep_drive() has turned both off.
+[[gnu::cold, clang::minsize]] void wake_drive(NvmeDriver &d) noexcept {
+    platform::ScopedIoLock guard(d.lock);
+    if (!d.asleep) return;
+    const uint64_t began = now_usec();
+    const bool back = restart_drive(d);
+    end_sleep_locked(d, back);
+    klog("[pectin:nvme] wake: drive %s in %llu ms%s\n", back ? "back" : "NOT back",
+         static_cast<unsigned long long>((now_usec() - began) / 1000ULL), power::lost_power() ? " after a loss of power" : "");
+}
+
+// Uses only memory that is always there: macOS may have to wait for this drive to get any other.
+unsigned long prov_setPowerState(void *, unsigned long state, IOService *) noexcept {
+    if (g_nvme) {
+        power::Doing step(power::nvme);
+        if (state) wake_drive(*g_nvme);
+        else if (power::sleeping()) {
+            sleep_drive(*g_nvme);
+            suspend::can_resume(suspend::nvme, may_lose_power());
+        }
+    }
+    return 0;   // kIOPMAckImplied
+}
+
+} // namespace
+
+bool may_lose_power() noexcept {
+    return !g_nvme || !g_nvme->online || __atomic_load_n(&g_nvme->saved, __ATOMIC_ACQUIRE);
+}
+
 // Stops a controller and its interrupt. If it does not stop it may still use its queues, so they stay allocated.
 [[gnu::cold]] void close_drive(NvmeDriver *drv) noexcept {
     {
@@ -1768,6 +2023,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     drv->lock = kpi_IOLockAlloc();
     drv->rc = rc;
     drv->where = where;
+    if (!bar0_hi && bar0_lo >= kRootMemoryBase && bar0_lo < kRootMemoryEnd) drv->bus_address = bar0_lo;
     drv->info.pcie_gen = link_gen;
     drv->info.pcie_width = link_width;
     drv->info.revision_id = static_cast<uint8_t>(config.read(where, pci::class_revision));
@@ -1910,9 +2166,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
         drv = open_drive(rc, first, link);
     } else if (kind == pci::bridge_class) {
         pci::Tree<Config> tree{config, kRootMemoryBase, kRootMemoryEnd};
-        rc.wr32(platform::kPcieBusNumbers, 0x00FF0100u);
-        tree.bridge(first);
-        rc.wr32(platform::kPcieBusNumbers, uint32_t(tree.last_bus) << 16 | 0x0100u);
+        number_buses(rc, tree);
         klog("[pectin:nvme] PCIe1 Gen%u x%u switch %04x:%04x, %u buses, %u NVMe\n", link & 0xFu, (link >> 4) & 0x3Fu,
              id & 0xFFFFu, id >> 16, tree.last_bus, tree.count);
         drv = open_startup_drive(rc, tree.drives, tree.count);
@@ -2026,6 +2280,7 @@ bool pcie1_bringup_link(MmioRegion &rc) noexcept {
     set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
     set_vslot(g_prov_vptr, kpi::kSlotSystemWillShutdown, prov_systemWillShutdown);
+    set_vslot(g_prov_vptr, kpi::kSlotSetPowerState, prov_setPowerState);
     auto *prov = static_cast<IOService *>(g_prov_inst);
     kpi_IOService_ctor(prov, g_prov_meta.as_meta());
     install_vptr(prov, g_prov_vptr);

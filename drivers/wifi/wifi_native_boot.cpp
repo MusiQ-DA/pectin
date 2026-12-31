@@ -1,3 +1,4 @@
+#include "power_plane.hpp"
 #include "sdio_bcm2712_dat1.hpp"
 #include "wifi_native_registry.hpp"
 
@@ -789,11 +790,25 @@ bool start_firmware(NativeStation &station) noexcept {
     return true;
 }
 
-// The firmware halted or the bus stopped answering. Tells macOS that the connection is gone, starts the
+volatile uint32_t wakes = 0; // how often macOS has woken up
+
+// The worker can wait for a minute without a connection. Its next pass restarts a radio that lost its power.
+// One that kept it goes on as before.
+IOReturn system_power(void *target, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    if (power::event(type, argument) == power::Event::wakes) {
+        __atomic_add_fetch(&wakes, 1u, __ATOMIC_RELEASE);
+        static_cast<sdio::Dat1Interrupt *>(target)->wake();
+    }
+    return kIOReturnSuccess;
+}
+
+// The firmware halted, the bus stopped answering, or the radio lost its power in a sleep. Tells macOS that the connection is gone, starts the
 // firmware again with the settings macOS chose, and reports the driver as available, so that macOS can rejoin.
 bool restart_firmware(NativeStation &station, bool irq_ok, ControlLink::Station &prev_state) noexcept {
     auto &endpoint = station.endpoint;
-    klog("[pectin:wifi] native firmware transport stopped, restarting\n");
+    klog("[pectin:wifi] native firmware %s, restarting\n",
+         station.host.lost_power() ? "lost its power in sleep" : "transport stopped");
+    power::Doing step(power::wifi);
     stop_mac80211_requests(endpoint);
     kpi_IOLockLock(endpoint.lock);
     const bool joining = prev_state == ControlLink::Station::Joining ||
@@ -862,6 +877,15 @@ void wake_native_station(void *context) noexcept {
     if (context) static_cast<sdio::Dat1Interrupt *>(context)->wake();
 }
 
+// A sleep without power can also interrupt a restart. That is no reason to give up.
+bool recover(NativeStation &station, bool irq_ok, ControlLink::Station &prev_state) noexcept {
+    for (;;) {
+        const uint32_t before = __atomic_load_n(&wakes, __ATOMIC_ACQUIRE);
+        if (restart_firmware(station, irq_ok, prev_state)) return true;
+        if (before == __atomic_load_n(&wakes, __ATOMIC_ACQUIRE)) return false;
+    }
+}
+
 uint64_t make_deadline_ms(uint64_t ms) noexcept {
     uint64_t delta = 0;
     kpi_nanoseconds_to_absolutetime(ms * 1000000ULL, &delta);
@@ -879,20 +903,26 @@ void worker(void *context) noexcept {
     if (irq_ok) {
         station->endpoint.wake_context = &station->irq;
         station->endpoint.wake_worker = wake_native_station;
+        // Without the interrupt, the worker never waits long.
+        if (!kpi_registerPrioritySleepWakeInterest(system_power, &station->irq, nullptr))
+            klog("[pectin:wifi] native radio gets no notice of sleep\n");
     }
     auto prev_state = ControlLink::Station::Idle;
     uint64_t last_telemetry_us = 0;
     for (;;) {
         station->host.begin_firmware_probe();
-        service_leave_and_abort(*station, prev_state);
-        service_power(*station);
-        service_mac_address(*station);
-        service_cipher_keys(*station);
-        service_join(*station, prev_state);
+        const bool lost_power = station->host.lost_power();
+        if (!lost_power) {
+            service_leave_and_abort(*station, prev_state);
+            service_power(*station);
+            service_mac_address(*station);
+            service_cipher_keys(*station);
+            service_join(*station, prev_state);
+        }
         const uint64_t rx_before = station->rx_ok;
         const uint64_t tx_before = station->tx_ok;
-        if (!station->radio.service()) {
-            if (restart_firmware(*station, irq_ok, prev_state)) continue;
+        if (lost_power || !station->radio.service()) {
+            if (recover(*station, irq_ok, prev_state)) continue;
             kpi_IOLockLock(station->endpoint.lock);
             station->endpoint.radio_up = false;
             kpi_IOLockUnlock(station->endpoint.lock);

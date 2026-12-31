@@ -280,6 +280,7 @@
         "kSlotConfigureReport": [137, "__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_"],
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
+        "kSlotSetPowerState": [259, "__ZN9IOService13setPowerStateEmPS_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],
         "kSlotMatchPropertyTableScore": [205, "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"],

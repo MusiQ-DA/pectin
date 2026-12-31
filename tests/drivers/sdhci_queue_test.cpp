@@ -140,10 +140,10 @@ struct Turns {
     std::recursive_mutex irq;
     std::function<void()> others;   // what happens while this thread sleeps
     std::atomic<uint64_t> *clock = nullptr;
-    bool working = false, locked = false, owned = false, signalled = false, woken = false;
+    bool absent = false, working = false, locked = false, owned = false, signalled = false, woken = false;
 
     bool worker() const { return working; }
-    void lock() { assert(!locked); locked = true; }
+    void lock() { assert(!locked && !absent); locked = true; }
     void unlock() { assert(locked); locked = false; }
     struct Blocked {};              // the worker would sleep until the card is free
     void own() {
@@ -625,6 +625,61 @@ static void power_off() {
     assert(!port.open(q) && !m.queue_mode && !port.cache.on && !port.cache.lost && port.online && !m.cuts);
 }
 
+// The board sleeps with requests under way and more on their way. The card loses its power meanwhile.
+static void sleeps() {
+    for (const bool returns : {true, false}) {
+        for (const bool caches : {true, false}) {
+            Bench b;
+            b.mixture(100);
+            while (b.port.completed < 50) b.hardware(), b.serve();
+            b.port.own();
+            assert(card::sleep(b.q, b.port.host, b.port.functions, b.port.cache));
+            assert(b.m.notified && b.m.unsaved.empty() && !b.m.running());
+            b.port.abandon();
+            b.port.disown();
+            const auto done = b.finished();
+            assert(done >= 50 && done < 100);
+            b.send(5000, 3, true);              // both wait for the card
+            b.send(6000, 3, false);
+            b.serve();
+            assert(b.finished() == done && !b.m.running());
+
+            b.port.own();
+            b.m.cut();
+            b.m.caches = caches;
+            if (!returns) b.m.pull();
+            card::wake(b.q, b.port.host, b.port.functions.performance, b.port.cache, returns && b.port.restart());
+            b.port.disown();
+            b.settle();
+            assert(b.q.queueing() == (returns && caches));
+            if (returns) b.check();
+            else assert(b.finished() == done);
+            for (auto &w : b.work) assert(w->completions == 1);
+        }
+    }
+
+    {                                           // a card that never queued: the driver has no lock for the queue yet
+        model::Machine m;
+        model::Port<Turns> port{m};
+        port.clock = &m.time;
+        port.absent = true;
+        queue::Queue<model::Port<Turns>> q{port};
+        assert(card::sleep(q, port.host, port.functions, port.cache));
+        card::wake(q, port.host, port.functions.performance, port.cache, true);
+        assert(card::retire(q, port.host, port.functions, port.cache));
+        q.close();
+    }
+
+    Bench b;                                    // nothing confirms the flush: the power has to stay
+    b.send(0, 8, true);
+    b.settle();
+    b.m.flush_error = 0x00080000;
+    b.port.own();
+    assert(!card::sleep(b.q, b.port.host, b.port.functions, b.port.cache));
+    b.port.disown();
+    b.offline(1);
+}
+
 // A completion may send the next request, and wait for it.
 static void nested() {
     for (const int after : {-1, 3}) {
@@ -806,6 +861,7 @@ int main() {
     failed_flushes();
     pulled();
     power_off();
+    sleeps();
     nested();
     for (unsigned seed = 1; seed <= 3; ++seed) {
         threads(seed, -1, false);

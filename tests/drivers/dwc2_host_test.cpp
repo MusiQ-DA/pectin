@@ -204,17 +204,36 @@ void split_interrupt() {
     CHECK(halted(m, e, 3, kChNak, 8, 1) == 8);
     CHECK(e.result(3).status == Status::Nak && e.result(3).next == Pid::Data1);
 
-    // The complete-split never succeeds: give up after three tries.
-    CHECK(e.start(3, interrupt()));
-    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    // Three complete-splits without an answer end the poll. That is no error, however often it happens.
+    for (unsigned attempt = 0; attempt < 5; ++attempt) {
+        CHECK(e.start(3, interrupt()));
         m.sof(7); CHECK(e.service() == 0);
         m.r[kHfnum] = 0;
         CHECK(halted(m, e, 3, kChAck) == 0);
         for (uint32_t u = 1; u <= 3; ++u) {
             m.sof(u); CHECK(e.service() == 0);
             m.r[kHfnum] = u + 1;
-            CHECK(halted(m, e, 3, kChNyet) == (attempt == 2 && u == 3 ? 8u : 0u));
+            CHECK(halted(m, e, 3, kChNyet) == (u == 3 ? 8u : 0u));
         }
+        CHECK(e.result(3).status == Status::Nak && e.result(3).next == Pid::Data1);
+    }
+
+    // The start-split's halt is seen a microframe late: the hub's answer is still fetched in time.
+    CHECK(e.start(3, interrupt()));
+    m.sof(7); CHECK(e.service() == 0);
+    m.r[kHfnum] = 9;
+    before = m.launches;
+    CHECK(halted(m, e, 3, kChAck) == 0);
+    CHECK(m.launches == before + 1 && (m.r[hcsplt(3)] & kSplitComplete));
+    CHECK(!(m.r[hcchar(3)] & kCharOddFrame)); // goes out in microframe 2
+    CHECK(halted(m, e, 3, kChNak, 8, 1) == 8);
+
+    // A device that answers with errors does fail.
+    CHECK(e.start(3, interrupt()));
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        m.sof(7); CHECK(e.service() == 0);
+        m.r[kHfnum] = 0;
+        CHECK(halted(m, e, 3, kChXactError) == (attempt == 2 ? 8u : 0u));
     }
     CHECK(e.result(3).status == Status::Error);
 }

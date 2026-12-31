@@ -2,6 +2,8 @@
 #include "hevc_engine.hpp"
 #include "hevc_bus.hpp"
 #include "v3d71_hw.hpp"
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 extern "C" {
 #include "check.h"
 }
@@ -17,6 +19,13 @@ extern "C" __attribute__((visibility("hidden"),noinline)) void *memcpy(void *dst
     volatile auto *d=static_cast<volatile uint8_t *>(dst);
     const auto *s=static_cast<const uint8_t *>(src);
     for (size_t i=0;i<n;++i) d[i]=s[i];
+    return dst;
+}
+extern "C" __attribute__((visibility("hidden"),noinline)) void *memmove(void *dst,const void *src,size_t n) noexcept {
+    if (uintptr_t(dst)-uintptr_t(src)>=n) return memcpy(dst,src,n);
+    volatile auto *d=static_cast<volatile uint8_t *>(dst);
+    const auto *s=static_cast<const uint8_t *>(src);
+    while (n--) d[n]=s[n];
     return dst;
 }
 
@@ -87,6 +96,7 @@ struct State {
     Entry queue[max_queue];
     uint32_t head, count, closers, opened;
     bool worker;
+    bool asleep;                        // or macOS is falling asleep: start nothing
     // The decoder and the camera processor share one translation, so both can
     // work at the same time, but only for the same session.
     Session *decoding, *converting;
@@ -111,13 +121,13 @@ bool first(const Session &s,uint64_t serial) noexcept {
     return true;
 }
 bool decoder_may() noexcept {
-    if (!g.count || g.closers) return false;
+    if (!g.count || g.closers || g.asleep) return false;
     const auto &e=g.queue[g.head];
     return (!g.converting || g.converting==e.s) && first(*e.s,e.s->stream[e.slot].serial);
 }
 bool converter_may(const Session &s,const Conversion &mine) noexcept {
     for (const auto &c:s.conversion) if (c.asking && c.asking<mine.asking) return false;
-    return !g.closers && !g.converting && (!g.decoding || g.decoding==&s) && first(s,mine.asking);
+    return !g.closers && !g.asleep && !g.converting && (!g.decoding || g.decoding==&s) && first(s,mine.asking);
 }
 void put(const char *key,uint64_t v) noexcept {
     if (auto *pe=kpi_IOService_getPlatform()) kpi_IORegistryEntry_setPropU64(pe,key,v,64u);
@@ -651,12 +661,32 @@ struct Setup {
     Setup() noexcept { kpi_IOLockLock(g.setup); }
     ~Setup() noexcept { kpi_IOLockUnlock(g.setup); }
 };
+
+// The hardware may lose its power in the sleep. Jobs that arrive meanwhile wait.
+IOReturn system_power(void *,void *,uint32_t type,IOService *,void *argument,unsigned long) noexcept {
+    const auto event=power::event(type,argument);
+    if (event==power::Event::other) return kIOReturnSuccess;
+    if (event==power::Event::falls_asleep) {
+        Locked l;
+        g.asleep=true;
+        while (g.decoding || g.converting) (void)kpi_IOLockSleep(g.lock,&g.event,kThreadUnint);
+        return kIOReturnSuccess;
+    }
+    if (event==power::Event::wakes && power::lost_power()) engine::resume();
+    Locked l;
+    g.asleep=false;
+    kpi_IOLockWakeup(g.lock,&g.work,true);
+    changed();
+    return kIOReturnSuccess;
+}
 } // namespace
 
 bool init() noexcept {
     if (!g.lock) g.lock=kpi_IOLockAlloc();
     if (!g.setup) g.setup=kpi_IOLockAlloc();
-    return g.lock && g.setup;
+    if (!g.lock || !g.setup) return false;
+    if (kpi_registerPrioritySleepWakeInterest(system_power,nullptr,nullptr)) suspend::can_resume(suspend::decoder);
+    return true;
 }
 void close_owner(uintptr_t owner) noexcept {
     if (!g.lock || !g.setup || !owner) return;

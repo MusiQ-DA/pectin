@@ -10,3 +10,4 @@ static void check(TrapFrame *frame, unsigned slot) {
 }
 
 void el2_handle_sync(TrapFrame *frame) { check(frame, 8); }
+void el2_resume_main(void) {}

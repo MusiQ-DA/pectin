@@ -1,0 +1,400 @@
+--- a/plat/rpi/common/aarch64/plat_helpers.S
++++ b/plat/rpi/common/aarch64/plat_helpers.S
+@@ -9,6 +9,7 @@
+ #include <assert_macros.S>
+ #include <platform_def.h>
+ #include <cortex_a72.h>
++#include <cortex_a76.h>
+ 
+ 	.globl	plat_crash_console_flush
+ 	.globl	plat_crash_console_init
+@@ -21,6 +22,9 @@
+ 	.globl	plat_rpi3_calc_core_pos
+ 	.globl	plat_secondary_cold_boot_setup
+ 	.globl	plat_rpi_get_model
++#if RPI5_SUSPEND
++	.globl	plat_rpi5_hold_poll
++#endif
+ 
+ 	/* -----------------------------------------------------
+ 	 *  unsigned int plat_my_core_pos(void)
+@@ -96,6 +100,13 @@
+ 	 */
+ 	mov	x1, PLAT_RPI3_TM_HOLD_STATE_WAIT
+ 	str	x1,[x0]
++#if RPI5_SUSPEND
++	/*
++	 * After a suspend to RAM the VC restarts all cores. The next suspend
++	 * may come before this one is turned on, and must power it down.
++	 */
++	b	plat_rpi5_hold_poll
++#endif
+ 
+ 	/* Wait until we have a go */
+ poll_mailbox:
+@@ -110,7 +121,50 @@
+ 	br	x1
+ endfunc plat_wait_for_warm_boot
+ 
++#if RPI5_SUSPEND
+ 	/* -----------------------------------------------------
++	 * void plat_rpi5_hold_poll (void);
++	 *
++	 * As plat_wait_for_warm_boot, for a hold entry that is
++	 * already WAIT. It can also power the core down, which
++	 * the VC requires of all cores before a suspend to RAM.
++	 * The function will never return.
++	 * -----------------------------------------------------
++	 */
++func plat_rpi5_hold_poll
++	/* Nothing else cleans the caches of a parked core. */
++	mov	x0, #DCCISW
++	bl	dcsw_op_level1
++	mov	x0, #DCCISW
++	bl	dcsw_op_level2
++
++	bl	plat_my_core_pos
++	lsl	x0, x0, #3
++	mov_imm	x2, PLAT_RPI3_TM_HOLD_BASE
++	add	x0, x0, x2
++1:
++	wfe
++	ldr	x1, [x0]
++	cmp	x1, PLAT_RPI5_TM_HOLD_STATE_PWRDN
++	b.eq	2f
++	cmp	x1, PLAT_RPI3_TM_HOLD_STATE_GO
++	b.ne	1b
++	mov_imm	x0, PLAT_RPI3_TM_ENTRYPOINT
++	ldr	x1, [x0]
++	br	x1
++2:
++	mov	x1, PLAT_RPI5_TM_HOLD_STATE_PWRDN_ACK
++	str	x1, [x0]
++	dsb	sy
++	mov	x1, #CORTEX_A76_CORE_PWRDN_EN_MASK
++	msr	CORTEX_A76_CPUPWRCTLR_EL1, x1
++	isb
++3:	wfi
++	b	3b
++endfunc plat_rpi5_hold_poll
++#endif
++
++	/* -----------------------------------------------------
+ 	 * void plat_secondary_cold_boot_setup (void);
+ 	 *
+ 	 * This function performs any platform specific actions
+@@ -148,7 +202,13 @@
+ 	mov_imm	x0, PLAT_RPI3_TM_HOLD_BASE
+ 	ldr	x0, [x0]
+ 	cmp	x0, PLAT_RPI3_TM_HOLD_STATE_BSP_OFF
++#if RPI5_SUSPEND
++	/* CPU_OFF never resets the primary, so this is the end of a suspend. */
++	mov_imm	x0, PLAT_RPI3_TM_ENTRYPOINT
++	ldr	x0, [x0]
++#else
+ 	adr	x0, plat_wait_for_warm_boot
++#endif
+ 	csel	x0, x0, xzr, eq
+ 	ret	x1
+ 1:	mov	x0, #0
+--- a/plat/rpi/common/include/rpi_shared.h
++++ b/plat/rpi/common/include/rpi_shared.h
+@@ -37,6 +37,11 @@
+ /* Called once from bl31_early_platform_setup2 after the counter prescaler is set. */
+ void rpi_counter_setup(void);
+ 
++/* Suspend to RAM on the Raspberry Pi 5, which powers the counter and GIC off. */
++void rpi5_counter_save(void);
++void rpi5_counter_restore(void);
++void rpi5_gic_restore(void);
++
+ /* Optional functions required in the Raspberry Pi 3 port */
+ unsigned int plat_rpi3_calc_core_pos(u_register_t mpidr);
+ 
+--- a/plat/rpi/common/rpi3_pm.c
++++ b/plat/rpi/common/rpi3_pm.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <assert.h>
++#include <stdbool.h>
+ 
+ #include <platform_def.h>
+ 
+@@ -21,6 +22,20 @@
+ #include <drivers/arm/gicv2.h>
+ #endif
+ 
++#if RPI5_SUSPEND
++#include <dsu_def.h>
++#include <rpi_shared.h>
++
++#define RPI5_MBOX1_WRITE_OFFSET		ULL(0x00000020)
++#define RPI5_MBOX1_STATUS_OFFSET	ULL(0x00000038)
++#define RPI5_MBOX_STATUS_FULL		U(0x80000000)
++#define RPI5_MBOX_CHAN_SUSPEND		U(9)
++
++/* CORTEX_A76_CPUPWRCTLR_EL1 and CLUSTERPWRDN_EL1 */
++DEFINE_RENAME_SYSREG_RW_FUNCS(rpi5_cpupwrctlr, S3_0_C15_C2_7)
++DEFINE_RENAME_SYSREG_RW_FUNCS(rpi5_clusterpwrdn, S3_0_C15_C3_6)
++#endif
++
+ /* Registers on top of RPI3_PM_BASE. */
+ #define RPI3_PM_RSTC_OFFSET		ULL(0x0000001C)
+ #define RPI3_PM_RSTS_OFFSET		ULL(0x00000020)
+@@ -134,6 +149,13 @@
+ 
+ static void rpi3_pwr_domain_off(const psci_power_state_t *target_state)
+ {
++#if RPI5_SUSPEND
++	/* Before PSCI reports this CPU as off, so that no CPU_ON gets lost. */
++	mmio_write_64(PLAT_RPI3_TM_HOLD_BASE +
++		      plat_my_core_pos() * PLAT_RPI3_TM_HOLD_ENTRY_SIZE,
++		      PLAT_RPI3_TM_HOLD_STATE_WAIT);
++	dsb();
++#endif
+ #ifdef RPI_HAVE_GIC
+ 	gicv2_cpuif_disable();
+ #endif
+@@ -183,12 +205,111 @@
+ 
+ void __dead2 plat_secondary_cold_boot_setup(void);
+ 
++#if RPI5_SUSPEND
++void __dead2 plat_rpi5_hold_poll(void);
++
++static bool rpi5_is_system_suspend(const psci_power_state_t *target_state)
++{
++	return target_state->pwr_domain_state[PLAT_MAX_PWR_LVL] ==
++		PLAT_LOCAL_STATE_OFF;
++}
++
++/* The VC only suspends once every core is powered down. */
++static void rpi5_pwrdn_held_cpus(void)
++{
++	for (unsigned int pos = 1U; pos < PLATFORM_CORE_COUNT; pos++) {
++		uintptr_t hold = PLAT_RPI3_TM_HOLD_BASE +
++			pos * PLAT_RPI3_TM_HOLD_ENTRY_SIZE;
++		unsigned int polls = 1000000U;
++
++		if (mmio_read_64(hold) != PLAT_RPI3_TM_HOLD_STATE_WAIT) {
++			continue;
++		}
++		mmio_write_64(hold, PLAT_RPI5_TM_HOLD_STATE_PWRDN);
++		dsb();
++		sev();
++		while ((mmio_read_64(hold) != PLAT_RPI5_TM_HOLD_STATE_PWRDN_ACK) &&
++		       (--polls != 0U)) {
++		}
++		if (polls == 0U) {
++			WARN("rpi5: CPU%u did not power down\n", pos);
++		}
++	}
++}
++
++static void __dead2 rpi5_suspend_to_ram(void)
++{
++	/* plat_get_my_entrypoint() finds this after the VC restarts the core. */
++	mmio_write_64(PLAT_RPI3_TM_HOLD_BASE, PLAT_RPI3_TM_HOLD_STATE_BSP_OFF);
++	rpi5_pwrdn_held_cpus();
++	rpi5_counter_save();
++	dcsw_op_all(DCCISW);
++	dsb();
++	isb();
++	while ((mmio_read_32(RPI3_MBOX_BASE + RPI5_MBOX1_STATUS_OFFSET) &
++		RPI5_MBOX_STATUS_FULL) != 0U) {
++	}
++	/* The VC cuts the power as soon as it handles this message. */
++	mmio_write_32(RPI3_MBOX_BASE + RPI5_MBOX1_WRITE_OFFSET,
++		      (mmio_read_32(PLAT_RPI3_TM_ENTRYPOINT) << 4) |
++		      RPI5_MBOX_CHAN_SUSPEND);
++	write_clusterpwrctlr_el1(0xf1);
++	dsb();
++	isb();
++	write_rpi5_clusterpwrdn(0x0);
++	dsb();
++	isb();
++	write_rpi5_cpupwrctlr(0x1);
++	dsb();
++	isb();
++	for (;;) {
++		wfi();
++	}
++}
++
++/* rpi5_suspend_to_ram() sends the request, after PSCI released its locks. */
++static void rpi5_pwr_domain_suspend(const psci_power_state_t *target_state)
++{
++}
++
++static void rpi5_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
++{
++	if (rpi5_is_system_suspend(target_state)) {
++		rpi5_counter_restore();
++		rpi5_gic_restore();
++	} else {
++		gicv2_pcpu_distif_init();
++		gicv2_cpuif_enable();
++	}
++}
++
++static void rpi5_get_sys_suspend_power_state(psci_power_state_t *req_state)
++{
++	for (unsigned int i = 0U; i <= PLAT_MAX_PWR_LVL; i++) {
++		req_state->pwr_domain_state[i] = PLAT_LOCAL_STATE_OFF;
++	}
++}
++#endif /* RPI5_SUSPEND */
++
+ static void __dead2 rpi3_pwr_down_wfi(
+ 		const psci_power_state_t *target_state)
+ {
+ 	uintptr_t hold_base = PLAT_RPI3_TM_HOLD_BASE;
+ 	unsigned int pos = plat_my_core_pos();
+ 
++#if RPI5_SUSPEND
++	if (rpi5_is_system_suspend(target_state)) {
++		rpi5_suspend_to_ram();
++	}
++	if (pos != 0U) {
++		/* The core stays powered, only the hold pen may power it down. */
++		write_rpi5_cpupwrctlr(0x0);
++		isb();
++		disable_mmu_el3();
++		plat_rpi5_hold_poll();
++	}
++#endif
++
+ 	if (pos == 0) {
+ 		/*
+ 		 * The secondaries will always be in a wait
+@@ -293,6 +414,11 @@
+ 	.pwr_domain_on = rpi3_pwr_domain_on,
+ 	.pwr_domain_on_finish = rpi3_pwr_domain_on_finish,
+ 	.pwr_domain_pwr_down = rpi3_pwr_down_wfi,
++#if RPI5_SUSPEND
++	.pwr_domain_suspend = rpi5_pwr_domain_suspend,
++	.pwr_domain_suspend_finish = rpi5_pwr_domain_suspend_finish,
++	.get_sys_suspend_power_state = rpi5_get_sys_suspend_power_state,
++#endif
+ 	.system_off = rpi3_system_off,
+ 	.system_reset = rpi3_system_reset,
+ 	.validate_power_state = rpi3_validate_power_state,
+--- a/plat/rpi/common/rpi4_bl31_setup.c
++++ b/plat/rpi/common/rpi4_bl31_setup.c
+@@ -215,3 +215,13 @@
+ 
+ 	plat_rpi_bl31_custom_setup();
+ }
++
++#if RPI5_SUSPEND
++/* The warm boot path does not run bl31_platform_setup(). */
++void rpi5_gic_restore(void)
++{
++	gicv2_distif_init();
++	gicv2_pcpu_distif_init();
++	gicv2_cpuif_enable();
++}
++#endif
+--- a/plat/rpi/rpi5/include/platform_def.h
++++ b/plat/rpi/rpi5/include/platform_def.h
+@@ -95,6 +95,16 @@
+ #define PLAT_RPI3_TM_HOLD_STATE_WAIT	ULL(0)
+ #define PLAT_RPI3_TM_HOLD_STATE_GO	ULL(1)
+ #define PLAT_RPI3_TM_HOLD_STATE_BSP_OFF	ULL(2)
++#define PLAT_RPI5_TM_HOLD_STATE_PWRDN	ULL(3)
++#define PLAT_RPI5_TM_HOLD_STATE_PWRDN_ACK	ULL(4)
++
++/*
++ * The 64-bit system counter across suspend to RAM, in the first page and clear
++ * of the trusted mailbox. The VC moves the first word, in crystal clocks, on by
++ * the time spent asleep. The second keeps the value from before the suspend.
++ */
++#define RPI5_ARM_TIMER64		ULL(0x140)
++#define RPI5_ARM_TIMER64_SAVED		ULL(0x148)
+ 
+ /*
+  * BL31 specific defines.
+--- a/plat/rpi/rpi5/include/rpi_hw.h
++++ b/plat/rpi/rpi5/include/rpi_hw.h
+@@ -47,6 +47,8 @@
+ 
+ #define	RPI4_LOCAL_CONTROL_BASE_ADDRESS		(RPI_IO_BASE + ULL(0x7c280000))
+ #define	RPI4_LOCAL_CONTROL_PRESCALER		(RPI_IO_BASE + ULL(0x7c280008))
++#define	RPI5_LOCAL_TIMER_LS			(RPI_IO_BASE + ULL(0x7c28001c))
++#define	RPI5_LOCAL_TIMER_MS			(RPI_IO_BASE + ULL(0x7c280020))
+ 
+ /*
+  * PCI Express
+--- a/plat/rpi/rpi5/platform.mk
++++ b/plat/rpi/rpi5/platform.mk
+@@ -105,6 +105,10 @@
+ RPI5_APPLE_TIMEBASE		?= 1
+ $(eval $(call assert_boolean,RPI5_APPLE_TIMEBASE))
+ $(eval $(call add_define,RPI5_APPLE_TIMEBASE))
++
++# PSCI SYSTEM_SUSPEND. Needs a bootloader that reports suspend-to-ram.
++RPI5_SUSPEND			:= 1
++$(eval $(call add_define,RPI5_SUSPEND))
+ $(eval $(call add_define,RPI3_USE_UEFI_MAP))
+ 
+ ifeq (${ARCH},aarch32)
+--- a/plat/rpi/rpi5/rpi5_setup.c
++++ b/plat/rpi/rpi5/rpi5_setup.c
+@@ -8,6 +8,7 @@
+ 
+ #include <arch_helpers.h>
+ #include <common/debug.h>
++#include <lib/cassert.h>
+ #include <lib/mmio.h>
+ #include <platform_def.h>
+ 
+@@ -94,6 +95,48 @@
+ 	return rpi5_syscnt_freq;
+ }
+ #endif /* RPI5_APPLE_TIMEBASE */
++
++#if RPI5_SUSPEND
++CASSERT(RPI5_ARM_TIMER64 >= PLAT_RPI3_TM_ENTRYPOINT +
++	PLAT_RPI3_TRUSTED_MAILBOX_SIZE, assert_arm_timer64_overlaps_tm);
++
++void rpi5_counter_save(void)
++{
++	/* Reading LS latches MS. */
++	uint32_t ls = mmio_read_32(RPI5_LOCAL_TIMER_LS);
++	uint32_t ms = mmio_read_32(RPI5_LOCAL_TIMER_MS);
++	uint64_t value = ((uint64_t)ms << 32) | ls;
++
++	mmio_write_64(RPI5_ARM_TIMER64_SAVED, value);
++	/* The VC counts on in crystal clocks. 54 / 24 is 9 / 4. */
++	if (plat_get_syscnt_freq2() == RPI5_APPLE_COUNTER_FREQ) {
++		value = value * 9U / 4U;
++	}
++	mmio_write_64(RPI5_ARM_TIMER64, value);
++}
++
++void rpi5_counter_restore(void)
++{
++	uint64_t value = mmio_read_64(RPI5_ARM_TIMER64_SAVED);
++	uint64_t now = mmio_read_64(RPI5_ARM_TIMER64);
++	uint32_t prescaler = RPI5_PRESCALER_DIV1;
++
++	if (plat_get_syscnt_freq2() == RPI5_APPLE_COUNTER_FREQ) {
++		prescaler = RPI5_PRESCALER_24MHZ;
++		now = now / 9U * 4U;
++	}
++	/* The counter must never go back, also if the VC left the time alone. */
++	if (now > value) {
++		value = now;
++	}
++	mmio_write_32(RPI4_LOCAL_CONTROL_BASE_ADDRESS, 0U);
++	mmio_write_32(RPI4_LOCAL_CONTROL_PRESCALER, prescaler);
++	/* The MS write applies both halves. */
++	mmio_write_32(RPI5_LOCAL_TIMER_LS, (uint32_t)value);
++	mmio_write_32(RPI5_LOCAL_TIMER_MS, (uint32_t)(value >> 32));
++	dsbsy();
++}
++#endif /* RPI5_SUSPEND */
+ 
+ void plat_rpi_bl31_custom_setup(void)
+ {

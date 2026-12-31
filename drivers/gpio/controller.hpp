@@ -22,11 +22,14 @@ struct Controller {
     Interrupts irq;
     IOSimpleLock *edgeLock;
     uint32_t watched;
+    unsigned boardPin;             // with boardHandler, see header.hpp
+    void (*boardHandler)();
     struct Events { uint32_t rising,falling; } events[pinCount];
     Bank<MmioRegion> bank;
     Config config;
     IOLock *lock;
     Claims claims;
+    SavedPin asleep[pinCount];     // the pins of apps, while macOS sleeps
     MmioRegion wire, ssi, clocks;
     bool i2cIrq, spiIrq;
     Service gpio, i2c, spi;

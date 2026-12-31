@@ -56,6 +56,33 @@ _start:
     b.lo    2b
     ldr     w1, [x22, x0]             // nothing behind the copy
     cbnz    w1, fail
+    // The record of a suspend in the last page of /pram moves too, once.
+    ldr     x23, =PRAM + SIZE - 0x1000
+    ldr     x24, =0x40090000
+    mov     w0, #1
+5:  str     w0, [x23, w0, uxtw #2]
+    add     w0, w0, #1
+    cmp     w0, #8
+    b.lo    5b
+    str     w0, [x23]
+    bl      trace
+    ldr     w1, [x24]
+    cmp     w1, #8
+    b.ne    fail
+    mov     w0, #1
+6:  ldr     w1, [x24, w0, uxtw #2]
+    cmp     w1, w0
+    b.ne    fail
+    add     w0, w0, #1
+    cmp     w0, #6
+    b.lo    6b
+    ldr     w0, [x23]
+    ldr     w1, [x24, #24]            // nothing more than the record
+    orr     w0, w0, w1
+    cbnz    w0, fail
+    ldr     x0, [x24, #0x40]
+    cmp     x0, x23
+    b.ne    fail
     adr     x0, pass
     b       print
 fail:
@@ -73,6 +100,10 @@ keep:
     str     x30, [sp, #-16]!
 #include "keep.S"
     ldr     x30, [sp], #16
+    ret
+
+trace:
+#include "trace.S"
     ret
 
 copy64:

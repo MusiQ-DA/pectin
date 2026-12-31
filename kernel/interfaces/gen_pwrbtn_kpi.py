@@ -23,6 +23,8 @@ SYMS = [
     ("kpi_pwrbtn_IOHIDEventService_handleStart", "__ZN17IOHIDEventService11handleStartEP9IOService"),
     ("kpi_pwrbtn_IOHIDEventService_dispatchEvent", "__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj"),
     ("kpi_pwrbtn_IOHIDEvent_keyboardEvent", "__ZN10IOHIDEvent13keyboardEventEyjjbj"),
+    ("kpi_pwrbtn_IOHIDEvent_countedKeyboardEvent", "__ZN10IOHIDEvent13keyboardEventEyjjbhbhj"),
+    ("kpi_pwrbtn_IOHIDEvent_setPhase", "__ZN10IOHIDEvent8setPhaseEt"),
     ("kpi_pwrbtn_IOHIDEvent_temperatureEvent", "__ZN10IOHIDEvent16temperatureEventEyij"),
     ("kpi_pwrbtn_IOHIDEvent_getIntegerValue", "__ZN10IOHIDEvent15getIntegerValueEjj"),
     ("kpi_pwrbtn_IOWorkLoop_workLoop", "__ZN10IOWorkLoop8workLoopEv"),

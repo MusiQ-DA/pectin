@@ -3,8 +3,9 @@
  *
  * The first half is pure and host-tested: it turns one AXP228 snapshot into the
  * values that macOS's own AppleCallbackPowerSource (an IOPMPowerSource) accepts.
- * Nothing here is estimated. Cycle count, temperature, health, design capacity
- * and time remaining are left out because the AXP228 does not report them.
+ * Voltage and current are measured. The percentage is the AXP228's own estimate.
+ * Cycle count, temperature, health and design capacity are left out, and the time
+ * remaining is sent as unknown, because the AXP228 does not report them.
  */
 
 #include "uconsole.hpp"
@@ -17,6 +18,9 @@ inline constexpr uint32_t kPollMs = 5000u;
 /* Voltage and current move all the time. Refresh them this often while the
  * charge state and percentage stay the same. */
 inline constexpr uint32_t kElectricalMs = 30000u;
+/* TimeRemaining in minutes, or this when it is not known: macOS then shows "no estimate". It does not work the
+ * time out by itself, and takes a missing value for 0 minutes. */
+inline constexpr uint32_t kTimeUnknown = 0xffffu;
 
 struct Report {
     bool installed = false;

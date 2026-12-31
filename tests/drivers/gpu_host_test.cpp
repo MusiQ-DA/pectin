@@ -429,6 +429,29 @@ static void recovery() {
     auto delay = [&](unsigned us) { assert(us == 1); ++waits; };
     assert(transition(sms, Transition::Power, delay));
     assert(sms.port == 0x400 && sms.command == (1u << 29) && waits == 2);
+    struct {
+        unsigned state = 0, polls = 0, command = 0;
+        void wr32(unsigned offset, unsigned value) { assert(offset == 0x400); command = value; }
+        unsigned rd32(unsigned offset) { assert(offset == 0x400); return polls++ < 2 ? 0xc : state; }
+    } off{};
+    assert(!power_off(off, [](unsigned) {}));
+    off = {0xd};
+    assert(power_off(off, [](unsigned) {}) && off.command == (1u << 30) && off.polls == 3);
+    struct {
+        unsigned left, control;
+        void wr32(unsigned offset, unsigned value) { assert(offset == 0x604); control = value; }
+        unsigned rd32(unsigned offset) {
+            if (offset == 0x604) return control;
+            assert(offset == 0x600 && (control & 2));
+            return left ? 1u << (left-- % 2 ? 16 : 24) : 0x37;    // counts, then only flags that don't matter
+        }
+    } hub{3, 0};
+    assert(stop_memory(hub, [](unsigned) {}) && !hub.left && hub.control == 2);
+    hub.control |= 8;
+    resume_memory(hub);
+    assert(hub.control == 8);
+    hub.left = 200000;
+    assert(!stop_memory(hub, [](unsigned) {}));
     Recovery state{};
     unsigned attempts = 0, restores = 0;
     bool mmu = false;

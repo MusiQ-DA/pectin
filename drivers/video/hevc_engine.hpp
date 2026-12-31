@@ -33,6 +33,9 @@ namespace engine {
 [[nodiscard]] bool suitable() noexcept;     // the board this was proven on
 [[nodiscard]] bool healthy() noexcept;      // cool, and no active power warning
 [[nodiscard]] bool start() noexcept;        // once per boot, then just usable()
+// After a sleep that took the power, with nothing running since before it. Without a
+// successful start() before, there is nothing to do.
+void resume() noexcept;
 [[nodiscard]] bool isolate(Space &) noexcept;
 // Converts one picture. The caller has just mapped the output and unmaps it with
 // forget(), after which the camera processor can no longer reach it.

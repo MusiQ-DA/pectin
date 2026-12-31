@@ -24,6 +24,12 @@ writeback::List scene_locked(DisplayState &d) noexcept {
                                kDesktopSize, filter_address(false)}, writeback::panel_turn);
 }
 
+void light_up_locked() noexcept {
+    if (!g_composer.unlit) return;
+    g_composer.unlit = false;
+    brightness::set_blanked(false);
+}
+
 /* The only user of the HVS, the MOP and the panel's DMA address once the display is registered.
  * Flips of the desktop and changes of the cursor only leave a request. One frame of the panel
  * shows all requests that came before its composition began. */
@@ -32,14 +38,25 @@ void compose_thread(void *) {
     auto &c = g_composer;
     kpi_IOLockLock(d.fb_lock);
     for (;;) {
-        while (!c.requests.picture) {
-            if (d.scan_owner || d.blanked) {
+        while (c.asleep) {
+            release_back_buffer_locked(d, false);
+            c.parked = true;
+            kpi_IOLockWakeup(d.fb_lock, &c.parked, false);
+            (void)kpi_IOLockSleep(d.fb_lock, &c.asleep, kThreadUnint);
+            c.parked = false;
+        }
+        while (!c.requests.picture && !c.asleep) {
+            if (c.unlit) {
+                if (kpi_IOLockSleepDeadline(d.fb_lock, &c.requests, c.unlit_until, kThreadUnint) == kThreadTimedOut)
+                    light_up_locked();
+            } else if (d.scan_owner || d.blanked) {
                 (void)kpi_IOLockSleep(d.fb_lock, &c.requests, kThreadUnint);
             } else if (sleep_locked(d.fb_lock, &c.requests, 100u) == kThreadTimedOut) {
                 // Before WindowServer flips, whoever draws in the boot framebuffer does not say so.
                 c.requests.add(false);
             }
         }
+        if (c.asleep) continue;
         if (!c.outputs.writable()) {
             kpi_IOLockUnlock(d.fb_lock);
             const bool taken = uconsole_display::wait_frame();
@@ -57,6 +74,9 @@ void compose_thread(void *) {
         // From here on the desktop is read from the front buffer, and the other one is free.
         if (c.requests.take().pointer_image) upload_pointer(d);
         const auto list = scene_locked(d);
+        uint64_t now = 0u;
+        kpi_clock_get_uptime(&now);
+        const bool redrawn = c.unlit && (d.scan_stats.armed != c.unlit_flips || now >= c.unlit_until);
         release_back_buffer_locked(d, true);
         kpi_IOLockUnlock(d.fb_lock);
 
@@ -67,7 +87,9 @@ void compose_thread(void *) {
             (void)uconsole_display::present(target.phys, kPanelStride);
             c.outputs.shown();
             ++c.frames;
+            if (redrawn && uconsole_display::wait_frame()) c.outputs.taken();
             kpi_IOLockLock(d.fb_lock);
+            if (redrawn) light_up_locked();
             continue;
         }
 
@@ -76,6 +98,7 @@ void compose_thread(void *) {
         klog("[pectin:uconsole] composition failed (%u so far): MOP control 0x%08x after %u us\n",
              c.failed, result.control, result.us);
         kpi_IOLockLock(d.fb_lock);
+        light_up_locked();
         c.requests.add(false);
         if (c.failures.rest()) {
             c.resting = true;
@@ -84,6 +107,47 @@ void compose_thread(void *) {
             c.resting = false;
         }
     }
+}
+
+bool g_panel_off = false;   // only panel_setPowerState(), which macOS calls once at a time
+
+/* The board may lose power in its sleep, and with it all that the HVS, the MOP and the panel were told.
+ * macOS calls this when it turns the display off before a sleep and on after it, and also at the start,
+ * when compose_thread() is already at work. */
+unsigned long panel_setPowerState(void *, unsigned long state, IOService *) noexcept {
+    auto &d = g_primary;
+    auto &c = g_composer;
+    if (state ? !g_panel_off : g_panel_off || !power::sleeping()) return 0;   /* kIOPMAckImplied */
+    power::Doing step(power::panel);
+    if (c.active) {
+        platform::ScopedIoLock held(d.fb_lock);
+        if (!state) {
+            c.asleep = true;
+            kpi_thread_wakeup_prim(&c.requests, false, kThreadAwakened);
+            kpi_thread_wakeup_prim(&c.resting, false, kThreadAwakened);
+            while (!c.parked) (void)kpi_IOLockSleep(d.fb_lock, &c.parked, kThreadUnint);
+        }
+    }
+    if (!state) {
+        uconsole_display::sleep();
+        g_panel_off = true;
+        return 0;
+    }
+    uint32_t version = 0u;
+    const bool composes = !c.active || g_writeback.start(version);
+    const bool lit = uconsole_display::wake();
+    if (!composes || !lit)
+        klog("[pectin:uconsole] wake: composition %s, panel %s\n", composes ? "ready" : "FAILED", lit ? "on" : "FAILED");
+    if (c.active && composes && lit) {
+        platform::ScopedIoLock held(d.fb_lock);
+        load_filter(d);
+        c.requests.add(true);
+        c.asleep = false;
+        kpi_IOLockWakeup(d.fb_lock, &c.asleep, false);
+    }
+    g_panel_off = !(composes && lit);
+    brightness::panel_woke();
+    return 0;
 }
 
 /* Composes one frame before the panel starts and looks at the result. macOS has to learn the shape

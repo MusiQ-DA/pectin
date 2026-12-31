@@ -31,6 +31,9 @@ struct BoCreateResult {
 
 bool init() noexcept;
 bool is_online() noexcept;
+// Around a sleep of the board, which takes the GPU's power.
+void sleep() noexcept;
+void wake() noexcept;
 
 struct PerfStats {
     uint64_t cl_us;

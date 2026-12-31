@@ -7409,6 +7409,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
                            NSUInteger vstart, NSUInteger cnt, BOOL indexed, id ibObj, NSUInteger ibo,
                            NSUInteger it, NSInteger bv, BOOL dynamicShader, const uint8_t *config, NSUInteger configLength);
 static int rv_ws_air_allows(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipelineState *pso, BOOL dynamicShader);
+static int rv_ws_air_mode(void);
 static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e);
 @implementation PectinV3DRenderCommandEncoder
 static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUInteger idx, NSUInteger *len) {
@@ -8040,6 +8041,15 @@ static inline const uint8_t *rv_enc_vbuf(PectinV3DRenderCommandEncoder *e, NSUIn
                 gfs = RV_FS_QC; R.qcOp = (tfn == 5) ? RV_OP_MUA : RV_OP_M1A; R.qcIn0 = in0; R.qcIn1 = in1;
             } else gfs = RV_FS_SKIP;
             if (gfs == RV_FS_QC && tfn == 13 && nimg == 0) { R.qcOp = RV_OP_IMG; R.qcIn0 = RV_IN_WHT; R.texFn = RV_TF_CMA; }
+            /* The built-in renderer does not know these settings. Use the pipeline's own shader and wait for it:
+             * macOS may not draw this again for a long time, and the login screen kept a wrong background. */
+            if (gfs == RV_FS_SKIP && !air && pso->_rvAirState > 0 && gRvForceLegacy != 1 && pt <= 4u && rv_ws_air_mode() &&
+                rv_ws_air_draw(self, pso, pt, vstart, cnt, indexed, ibObj, ibo, it, bv, YES, fc, fcl)) {
+                if (verts != stackVerts) free(verts);
+                if (vok != stackOk) free(vok);
+                ++gRvStatDraws;
+                return YES;
+            }
             if (gfs == RV_FS_SKIP) {
                 static int sCfgLogs = 0;
                 if (sCfgLogs < 48) {

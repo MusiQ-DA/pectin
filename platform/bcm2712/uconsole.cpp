@@ -29,6 +29,7 @@ struct SavedPins {
 };
 
 struct State {
+    bool known;
     bool initialized = false;
     bool present = false;
     bool rails_enabled = false;
@@ -177,23 +178,18 @@ bool takeLatched(uint8_t reg, uint8_t mask, uint8_t &seen) noexcept {
 }
 
 void enablePek() noexcept {
-    // Enable PEK short/long (IRQ3 bits 0/1) and falling/rising edges (IRQ5 bits 5/6).
-    (void)updateReg(axp228::kRegIrq3En, 0x03u, 0x03u);
-    (void)updateReg(axp228::kRegIrq5En, 0x60u, 0x60u);
-    // Forget the press that switched the board on.
-    uint8_t irq3 = 0u, irq5 = 0u;
-    (void)takeLatched(axp228::kRegIrq3State, axp228::kIrq3Pek, irq3);
-    (void)takeLatched(axp228::kRegIrq5State, axp228::kIrq5Pek, irq5);
+    for (uint8_t i = 0u; i < sizeof axp228::kIrqEnable; ++i) {
+        (void)writeReg(static_cast<uint8_t>(axp228::kRegIrq1En + i), axp228::kIrqEnable[i]);
+        // Forget old events, such as the press that switched the board on.
+        (void)writeReg(static_cast<uint8_t>(axp228::kRegIrq1State + i), 0xffu);
+    }
 }
 
 }  // namespace
 
 bool present() noexcept { return g.present; }
 
-bool init() noexcept {
-    if (g.initialized) return g.present;
-    g.initialized = true;
-
+static bool identify() noexcept {
     int enabled = 1;
     if (kpi_PE_parse_boot_argn(kDisableBootArg, &enabled, sizeof enabled) && enabled == 0) {
         klog("[pectin:uconsole] disabled by %s=0\n", kDisableBootArg);
@@ -249,6 +245,26 @@ bool init() noexcept {
     return true;
 }
 
+bool init() noexcept {
+    if (g.initialized) return g.present;
+    g.initialized = true;
+    (void)identify();
+    __atomic_store_n(&g.known, true, __ATOMIC_RELEASE);
+    return g.present;
+}
+
+bool known() noexcept { return __atomic_load_n(&g.known, __ATOMIC_ACQUIRE); }
+
+// A sleep may take the power from RP1 and with it the setup of the pins. The AXP228 keeps its own.
+void wake() noexcept {
+    if (!g.present) return;
+    platform::ScopedIoLock held(g.lock);
+    configurePin(kSdaPin);
+    configurePin(kSclPin);
+    configurePin(kIrqPin);
+    platform::dsb_sy();
+}
+
 bool read_battery(BatterySnapshot &out) noexcept {
     if (!g.present) return false;
     uint8_t input = 0u, op = 0u, fg = 0u;
@@ -281,7 +297,7 @@ bool read_pek(bool &press, bool &release) noexcept {
     release = false;
     if (!g.present) return false;
     // The AXP228 holds its interrupt line low while an event is pending. Reading the bus takes most
-    // of a millisecond, so do that every time only then. The line is unproven, hence the slow look.
+    // of a millisecond, so do that every time only then. The slow look serves polling, see pwrbtn.
     static uint32_t quiet = 0u;
     if (((g.rio.rd32(kRioIn) >> kIrqPin) & 1u) && ++quiet < 10u) return true;
     quiet = 0u;
@@ -293,6 +309,8 @@ bool read_pek(bool &press, bool &release) noexcept {
     release = edges.release;
     return true;
 }
+
+bool irq_line_low() noexcept { return g.present && !((g.rio.rd32(kRioIn) >> kIrqPin) & 1u); }
 
 bool power_off() noexcept {
     if (!g.present) return false;

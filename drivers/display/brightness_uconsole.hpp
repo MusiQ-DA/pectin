@@ -95,5 +95,8 @@ void start() noexcept;
 void show(const void *swap, uint32_t size) noexcept;
 /* Switch the backlight off, or back on at the user's level. */
 void set_blanked(bool blanked) noexcept;
+bool blanked() noexcept;
+/* The panel is back after a sleep, with its backlight off. */
+void panel_woke() noexcept;
 
 }  // namespace pectin::brightness

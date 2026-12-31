@@ -8,6 +8,8 @@ SDRAM_BANKLOW=3
 
 Since December 2024, the Raspberry Pi 5 bootloader arranges memory for kernels that treat it as several NUMA regions, as Raspberry Pi’s Linux kernel does. macOS doesn’t. For kernels without NUMA, [Raspberry Pi suggests](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#SDRAM_BANKLOW) the value 3. **Raspberry Pi OS is fastest with the default**, so restore it if you go back.
 
+**On a uConsole it rules out suspend to RAM:** the board doesn’t wake up again with this setting. Pectin then uses the sleep that keeps the board powered. See [suspend to RAM](uconsole.md#suspend-to-ram).
+
 ## Results
 
 Measured on macOS 27.2.1 (26B131) on 22 and 23 December 2026, before and after the change. Higher is better.

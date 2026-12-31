@@ -20,6 +20,7 @@
 
 #include "sysinfo_pi5.hpp"
 
+#include "suspend_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
@@ -393,6 +394,7 @@ void publish() noexcept {
         uint32_t len = 0;
         while (config[len]) ++len;
         set_data(chosen, "bootloader-config", config, len + 1u);
+        if (len + 1u < sizeof(config)) suspend::use_settings(config);  // not if some may be missing
     }
 
     publish_production_status(chosen);

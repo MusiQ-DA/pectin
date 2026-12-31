@@ -2,6 +2,8 @@
 // service. Below it, a decoder and a camera processor of which only the rules
 // are real: who may run together, and what must be mapped when.
 #include "hevc_engine.hpp"
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 #include "hevc_service.hpp"
 #include "hevc_uapi.h"
 #include "v3d71_hw.hpp"
@@ -88,6 +90,12 @@ uint64_t where(const Space &s,uint64_t address,bool write) {
 }
 }
 
+using Listener=IOReturn(void *,void *,uint32_t,IOService *,void *,unsigned long);
+Listener *listener;
+bool able=false;
+std::atomic<unsigned> resumed{0};
+void pectin::suspend::can_resume(Part part,bool can) noexcept { CHECK(part==decoder); able=can; }
+
 extern "C" {
 struct Waiting { std::condition_variable_any wake; unsigned turn=0; };
 struct pectin_test_lock { std::mutex mutex; std::map<void *,Waiting> events; };
@@ -116,6 +124,7 @@ void *kpi_IOCreateThread(IOThreadFunc f,void *a) { std::thread(f,a).detach(); re
 void *kpi_IOMallocData(size_t n) { return std::malloc(n); }
 void kpi_IOFreeData(void *p,size_t) { std::free(p); }
 IOService *kpi_IOService_getPlatform() { return nullptr; }
+void *kpi_registerPrioritySleepWakeInterest(Listener *f,void *,void *) { listener=f; return &able; }
 bool kpi_IORegistryEntry_setPropU64(void *,const char *,uint64_t,unsigned int) { return true; }
 IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(IOOptionBits,size_t n,size_t) {
     return reinterpret_cast<IOBufferMemoryDescriptor *>(new Descriptor(n));
@@ -181,6 +190,7 @@ bool usable() noexcept { return !dead; }
 bool suitable() noexcept { return true; }
 bool healthy() noexcept { return true; }
 bool start() noexcept { return !dead; }
+void resume() noexcept { CHECK(!decoding && !converting); ++resumed; }
 uint32_t reason() noexcept { return 0; }
 namespace { std::atomic<Space *> current{nullptr}; }
 void enter(Space &s,std::atomic<Space *> &mine,std::atomic<Space *> &other) {
@@ -424,10 +434,48 @@ void step_by_step() {
     std::puts("PASS one film gets a picture ready while the camera processor has the one before, in order, and closes in between");
 }
 }
+// Every job of before the sleep is finished before the power goes. What arrives meanwhile waits for the wake-up.
+void sleeps() {
+    steady=true;
+    const auto tell=[](uint32_t flags,uint32_t from,uint32_t to) {
+        power::CapabilityChange c{1,0,flags,0,from,to};
+        const auto e=power::event(power::capability_change,&c);
+        power::note_sleep(e);
+        if (e==power::Event::wakes) power::power_loss=2;
+        CHECK(listener(nullptr,nullptr,power::capability_change,nullptr,&c,0)==kIOReturnSuccess);
+    };
+    const auto film=open(21);
+    ready(21,film,0,0);
+    ready(21,film,1,1);
+    hold=true;
+    Call first(21,film,0,1);
+    until([] { return converting!=nullptr; });
+    std::atomic<bool> off{false};
+    std::thread sleep([&] { tell(1,1,0); off=true; });
+    nap(5000);
+    CHECK(!off);
+    hold=false;
+    sleep.join();
+    CHECK(!first.end() && !decoding && !converting);
+    const auto before=starts.load();
+    Call second(21,film,1,2);
+    CHECK(!decode(21,film,0,2).r);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(starts==before && !second.done && !resumed);
+    tell(1,0,1);
+    CHECK(resumed==1 && !second.end());
+    until([&] { return starts==before+2 && !decoding; });
+    tell(2,0,1);
+    CHECK(resumed==1);
+    service::close_owner(21);
+    for (auto *s:surface) CHECK(s->references==1 && !s->memory->wired && !s->written);
+    steady=false;
+    std::puts("PASS jobs around a sleep: none runs in it, none is lost");
+}
 int main() {
     alarm(60);         // a program that waits forever
     for (auto &s:surface) s=new Surface(surface_bytes);
-    CHECK(service::init());
+    CHECK(service::init() && listener && able);
     std::atomic<bool> stop{false};
     std::thread always([&] { greedy(4,stop); });
     everybody(15);
@@ -440,6 +488,7 @@ int main() {
                 converted.load(),together.load(),most.load());
     CHECK(most<100);    // nobody starves
     step_by_step();
+    sleeps();
     die_after=40;
     everybody(1000);
     CHECK(dead);

@@ -12,6 +12,7 @@ struct Job {
 };
 [[nodiscard]] bool untouched() noexcept;    // idle, and nobody has used it since power-up
 [[nodiscard]] bool start() noexcept;        // once, with its clock on
+[[nodiscard]] bool resume() noexcept;       // the same after a loss of power, with no picture under way
 // Sleeps until the picture is written. False is final: it may still be writing.
 [[nodiscard]] bool run(const Job &,uint32_t &us) noexcept;
 }

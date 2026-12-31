@@ -7,7 +7,7 @@ from pathlib import Path
 
 if os.environ.get("PECTIN_PROBES_DIR"): sys.path.insert(0, os.environ["PECTIN_PROBES_DIR"])
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from image import BootArguments, ImageLayout, align64, keep_panic_log
+from image import BootArguments, ImageLayout, align64, keep_panic_log, keep_suspend_trace
 from appledt import DeviceTree, Property
 from heat_sensor import add_heat_sensor
 from light_sensor import add_light_sensor
@@ -31,6 +31,8 @@ VC_MBOX_PA      = 0x107c013880
 EL2_PA    = 0x40080000
 EL2_BYTES = 64 * 1024
 PANIC_LOG_PA = 0x42D00000  # copy of the last panic log
+SUSPEND_TRACE_PA = 0x40090000  # platform/bcm2712/suspend_trace.h. Nothing is loaded in this page.
+SUSPEND_TRACE_BYTES = 0x1000
 WIFI_FW_PA = 0x42E00000
 BT_HCD_PA = 0x42EF0000
 RADIO_FW_LIMIT = 0x42F00000
@@ -137,7 +139,7 @@ def main():
     assert panic_pa % 0x4000 == 0 and panic_pa + PANIC_SIZE == fb_fallback_pa
     # The incoming firmware FDT and the splash are below EL2_PA. XNU manages
     # memory from PHYS_BASE. Keep the panic log and the two radio extents strictly disjoint.
-    if not (EL2_PA + EL2_BYTES <= PANIC_LOG_PA < PANIC_LOG_PA + PANIC_SIZE <= WIFI_FW_PA < BT_HCD_PA
+    if not (EL2_PA + EL2_BYTES <= SUSPEND_TRACE_PA < SUSPEND_TRACE_PA + SUSPEND_TRACE_BYTES <= PANIC_LOG_PA < PANIC_LOG_PA + PANIC_SIZE <= WIFI_FW_PA < BT_HCD_PA
             < RADIO_FW_LIMIT <= PHYS_BASE <= panic_pa < fb_fallback_pa and RADIO_FW_LIMIT <= DT_PA):
         raise SystemExit("Radio firmware reservation intersects the boot memory layout")
     hcd_payload, hcd_descriptor = load_bluetooth_hcd()
@@ -165,7 +167,8 @@ def main():
     ld_script = el2_src / "resident.ld"
     subprocess.run([
         "aarch64-elf-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
-        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
+        "-mstrict-align",  # EL2 runs without its MMU, where an unaligned access faults
+        "-DTARGET_PI5", "-I", str(SRC.parents[1] / "platform/bcm2712"), "-Wl,-T," + str(ld_script),
         f"-Wl,--defsym=resident_base={EL2_PA},--defsym=resident_bytes={EL2_BYTES}",
         str(el2_src / "cpu.S"), str(el2_src / "el2.c"),
         "-o", str(WORK / "vma2_el2_pi5.elf")
@@ -659,6 +662,7 @@ def main():
         raise ValueError("Invalid firmware device tree reservation")
     panic_log_asm = keep_panic_log(DT_PA + dt_offs["/device-tree/pram/reg"][0],
                                    DT_PA + dt_offs["/device-tree/chosen/pectin-panic-log"][0], PANIC_LOG_PA, PANIC_SIZE)
+    panic_log_asm += keep_suspend_trace(DT_PA + dt_offs["/device-tree/pram/reg"][0], PANIC_SIZE, SUSPEND_TRACE_PA)
     (WORK / "vma2_pi5.dt").write_bytes(dt_blob)
     print(f"[pectin:pack] DT: /chosen/firmware-fdt @+{hex(off_fdt)} (Stage-1 records the firmware FDT from x0)")
     fdt_patch_asm = f"""

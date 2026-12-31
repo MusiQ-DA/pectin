@@ -1,3 +1,4 @@
+#include "power_plane.hpp"
 #include "watchdog.hpp"
 #include "watchdog_checkins.hpp"
 
@@ -188,7 +189,44 @@ void test_shutdown() {
 
 }  // namespace
 
+static void stuck_sleep() {
+    using namespace pectin::power;
+    for (int i = 0; i < 100; ++i) assert(!stuck(12));            // awake
+    CapabilityChange change{};
+    const auto tell = [&](uint32_t from, uint32_t to, uint32_t flags) {
+        change = {0, 0, flags, 0, from, to};
+        note_sleep(event(capability_change, &change));
+    };
+    tell(0xf, 9, 1), tell(0xf, 9, 2);                            // the screen goes off
+    assert(!changing && !sleeping());
+    note_sleep(event(will_sleep, nullptr));                      // comes with a lit screen only
+    assert(!changing && !sleeping());
+    tell(9, 0, 1);
+    assert(sleeping());
+    for (int i = 0; i < 11; ++i) assert(!stuck(12));
+    tell(9, 0, 2);
+    assert(sleeping());
+    tell(0, 9, 1);
+    assert(!sleeping());                                                                               // the board slept: the count starts anew
+    for (int i = 0; i < 11; ++i) assert(!stuck(12));
+    assert(stuck(12));
+    tell(0, 9, 2);
+    for (int i = 0; i < 100; ++i) assert(!stuck(12));
+    tell(9, 0, 1);
+    tell(9, 9, 2);                                               // called off
+    assert(!changing && !sleeping());
+    tell(9, 0, 1);
+    note_sleep(event(will_not_sleep, nullptr));
+    for (int i = 0; i < 100; ++i) assert(!stuck(12) && !sleeping());
+    {
+        Doing one(gpu), two(usb);
+        assert(steps == (gpu | usb));
+    }
+    assert(!steps);
+}
+
 int main() {
+    stuck_sleep();
     test_not_armed_by_itself();
     test_interrupt();
     test_countdown();

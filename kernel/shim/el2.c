@@ -5,6 +5,7 @@
 #include "sleep.h"
 #include <stdint.h>
 #include "frame.h"
+#include "suspend_trace.h"
 
 #ifdef TARGET_PI5
 #define UART_BASE 0x1c00030000ULL
@@ -14,7 +15,9 @@
 #define GICC_BASE 0x107fffa000ULL
 #define POWER_BASE 0x107d200000ULL
 #define CORE_AFFINITY_SHIFT 8 // BCM2712 numbers cores in Aff1
+#define BOARD_AT(address) (address)
 #endif
+#include "board.h"
 #else
 #define UART_BASE 0x09000000ULL
 #endif
@@ -43,6 +46,9 @@
 #define PECTIN_HVC_WAKE_TAKE       0x7777000aULL
 #define PECTIN_HVC_WAKE_EARLY      0x7777000bULL
 #define PECTIN_HVC_CLASS_COUNTS    0x7777000cULL
+#define PECTIN_HVC_SUSPEND_TO_RAM  0x7777000dULL
+#define PECTIN_HVC_SLEEP_NOTE      0x7777000eULL
+#define PECTIN_HVC_LOST_POWER      0x7777000fULL
 
 /* UART writes are synchronous while the trapped CPU waits. Stage 1 only
  * requests the full console for a working transmitter without quiet. */
@@ -58,8 +64,23 @@ static volatile uint64_t g_cpu_ctx[MAX_CPUS];
 static volatile uint32_t g_online[MAX_CPUS];
 static volatile uint32_t g_gic_if[MAX_CPUS];      /* own GIC CPU interface bit (banked ITARGETSR0) */
 static LineSet g_wake_sources;                    /* shared interrupts that end a sleep */
+/* g_to_ram. Brief is for tests: it allows it too, but ends by itself. */
+enum { Allow = 1, Timed = 3, Brief = 4 };
+static uint32_t g_timed;                          /* for tests: a sleep with power ends by itself, and leaves a record */
 static uint32_t g_woken_by;                       /* the one that ended the last sleep, until taken */
 static volatile uint32_t g_early_wake;            /* one that came while macOS fell asleep, or 0 */
+static uint32_t g_to_ram;                         /* the drivers can resume from a suspend to RAM */
+static uint64_t g_resume_entry, g_resume_context; /* where the kernel continues after it */
+static uint32_t g_resume_watchdog;
+static uint32_t g_key_pin;                        /* RP1 pulls it low when the power key is pressed */
+static uint32_t g_lost_power;                     /* in the last sleep */
+static uint32_t g_looks;                          /* at the key, in this suspend */
+static Alarm g_alarm;                             /* the kernel's */
+/* Each look powers the board for one to two seconds. After about five minutes they are rarer, to save the battery. */
+enum { LookSeconds = 5, LateLookSeconds = 15, EarlyLooks = 50, BriefLooks = 6, Attempts = 3 };
+static Distributor g_distributor;
+static Board g_board;
+#define POWER_OFF 1ULL                            /* in g_cpu_entry: turn a parked core off */
 
 static inline uint64_t read_cntpct(void);
 static inline uint64_t read_cntfrq(void);
@@ -311,6 +332,8 @@ static void el2_flush_xnu_smp_handoff(void) {
 #endif
 
 extern void el2_secondary_trampoline(void);
+extern void el2_off_trampoline(void);
+extern void enter_el1_kernel(uint64_t entry_pa, uint64_t x0_arg);
 
 static inline uint64_t psci_smc4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     register uint64_t x0 __asm__("x0") = a0;
@@ -378,10 +401,177 @@ static uint64_t park(TrapFrame *frame) {
     __asm__ volatile("dsb sy" ::: "memory");
     while (g_cpu_entry[cpu] == 0) __asm__ volatile("wfe" ::: "memory");
     __asm__ volatile("dmb ish" ::: "memory");
+    if (g_cpu_entry[cpu] == POWER_OFF) psci_smc4(CPU_OFF, 0, 0, 0); /* does not return */
     return restart_at(frame, cpu, g_cpu_entry[cpu], g_cpu_ctx[cpu]);
 }
 
-/* SYSTEM_SUSPEND. The board keeps its power and memory. This core idles until a
+extern void el2_resume_trampoline(void);
+
+static uint32_t board_read(uint64_t address) { return *(volatile uint32_t *)BOARD_AT(address); }
+static void board_write(uint64_t address, uint32_t value) {
+    *(volatile uint32_t *)BOARD_AT(address) = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void board_wait(uint32_t microseconds) {
+    const uint64_t begin = read_cntpct(), budget = read_cntfrq() * microseconds / 1000000u;
+    while (read_cntpct() - begin <= budget) {}
+}
+
+/* The data cache is off here, so each stage reaches the memory at once. What macOS left of this line
+ * in the cache must not follow later. */
+static void trace(enum SuspendStage stage, uint32_t detail) {
+    volatile SuspendTrace *record = *(volatile SuspendTrace *volatile *)SUSPEND_TRACE_LIVE;
+    if (!record) return;
+    __asm__ volatile("dc civac, %0\ndsb sy" :: "r"(record) : "memory");
+    static uint32_t cycles;
+    if (stage == SuspendAsked) ++cycles;
+    record->magic = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    record->stage = stage;
+    record->detail = detail;
+    record->cycles = cycles;
+    record->check = suspend_trace_check(stage, detail, cycles);
+    __asm__ volatile("dsb sy" ::: "memory");
+    record->magic = SUSPEND_TRACE_MAGIC;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void trace_step(BoardStep step) { trace(SuspendBoard, step); }
+
+static _Noreturn void restart_board(void) {
+    psci_smc4(SYSTEM_RESET, 0, 0, 0);
+    for (;;) __asm__ volatile("wfe");
+}
+
+/* As the kernel had it before the suspend. */
+static void restore_watchdog(volatile uint32_t *power) {
+    if (g_resume_watchdog) resume_watchdog(power, g_resume_watchdog);
+    else pause_watchdog(power);
+}
+
+/* The firmware cuts the power and continues at el2_resume_trampoline. Returns only if it refuses. */
+static uint64_t cut_power(void) {
+    uint64_t pending;
+    __asm__ volatile("mrs %0, isr_el1" : "=r"(pending));
+    trace(SuspendAsked, (uint32_t)pending);
+    const uint64_t status = psci_smc4(SYSTEM_SUSPEND64, (uintptr_t)el2_resume_trampoline, 0, 0);
+    trace(SuspendRefused, (uint32_t)status);
+    return status;
+}
+
+static void stay_on(volatile uint32_t *power) {
+    trace(SuspendRefused, 0);
+    restore_watchdog(power);
+}
+
+/* Firmware powers all but the memory off until the clock's alarm. Returns only if that is not possible. The other cores are then off but can be woken as usual. */
+static void suspend_to_ram(uint64_t entry, uint64_t context) {
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
+    /* From here on a hang restarts the board. The countdown stands still while the power is off
+     * and is full again when EL2 resumes, so the firmware is asked with the watchdog running. */
+    g_resume_watchdog = power[WatchdogControl] & WatchdogAction;
+    resume_watchdog(power, WatchdogRestart);
+    trace(SuspendBegun, 0);
+    for (unsigned i = 1; i < MAX_CPUS; ++i) {
+        const uint64_t affinity = (uint64_t)i << CORE_AFFINITY_SHIFT;
+        if (psci_smc4(AFFINITY_INFO64, affinity, 0, 0) == AFFINITY_OFF) continue;
+        g_cpu_entry[i] = POWER_OFF;
+        __asm__ volatile("dsb sy\nsev" ::: "memory");
+        const uint64_t begin = read_cntpct(), budget = read_cntfrq() / 10u;
+        while (psci_smc4(AFFINITY_INFO64, affinity, 0, 0) != AFFINITY_OFF)
+            if (read_cntpct() - begin > budget) return stay_on(power);
+    }
+    g_resume_entry = entry;
+    g_resume_context = context;
+    trace(SuspendBegun, 1);
+    save_distributor(gicd, &g_distributor);
+    save_board(&g_board);
+    trace(SuspendBegun, 2);
+    /* Without RP1 there is no key to look at, and without an alarm nothing would wake the board. */
+    g_looks = 0;
+    if (!g_board.linked || !save_alarm(&g_alarm)) return stay_on(power);
+    if (!set_alarm(LookSeconds)) {
+        restore_alarm(&g_alarm);
+        return stay_on(power);
+    }
+    /* A pending interrupt would keep this core from powering down, and the firmware waits for that. */
+    static const LineSet none;
+    quiet_interrupts(gicd, none, g_distributor.enabled);
+    /* Reading RP1's UART would stall from here on. */
+    __atomic_store_n(&console_stopped, 1u, __ATOMIC_RELAXED);
+    trace(SuspendBegun, 3);
+    stop_board(&g_board);
+    cut_power();
+    /* RP1 has lost its state already. */
+    restore_alarm(&g_alarm);
+    restart_board();
+}
+
+/* The firmware restarts all cores after a suspend. A core that has not been on since then may not power down
+ * for the next one, which never ends then. So they come on and go off again, as they do under Linux. */
+static int cycle_cores(void) {
+    for (unsigned i = 1; i < MAX_CPUS; ++i) {
+        const uint64_t affinity = (uint64_t)i << CORE_AFFINITY_SHIFT;
+        if (psci_smc4(CPU_ON64, affinity, (uintptr_t)el2_off_trampoline, 0)) return 0;
+        const uint64_t begin = read_cntpct(), budget = read_cntfrq() / 10u;
+        while (psci_smc4(AFFINITY_INFO64, affinity, 0, 0) != AFFINITY_OFF)
+            if (read_cntpct() - begin > budget) return 0;
+    }
+    return 1;
+}
+
+/* RP1's link sometimes needs another try, and there are many in a night. */
+static BoardStep connect(void) {
+    BoardStep failed = BoardDone;
+    for (unsigned i = 0; i < Attempts; ++i)
+        if (!(failed = connect_board(&g_board, trace_step))) break;
+    return failed;
+}
+
+/* The board is on for a moment, with RP1 as the only device. Without a press, cut the power again, which
+ * comes back at el2_resume_main(). Returns when macOS has to continue, or with the step that failed. */
+static BoardStep look_at_key(void) {
+    int pressed = 0;
+    BoardStep failed = connect();
+    if (!failed) failed = read_key(&g_board, g_key_pin, &pressed);
+    if (failed) return failed;
+    g_woken_by = pressed ? first_line(g_wake_sources) : 0;
+    ++g_looks;
+    if (pressed || (g_looks >= BriefLooks && g_to_ram == Brief) || !cycle_cores()) return BoardDone;
+    if (!set_alarm(g_looks < EarlyLooks ? LookSeconds : LateLookSeconds)) return BoardDone;
+    static const LineSet none;
+    LineSet enabled;
+    quiet_interrupts((volatile uint32_t *)GICD_BASE, none, enabled);
+    stop_board(&g_board);
+    cut_power();
+    return connect(); /* refused */
+}
+
+/* Core 0 after a suspend to RAM, with its registers and the GIC as after a reset. */
+void el2_resume_main(void) {
+    volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
+    /* First of all, so that a hang from here on restarts the board. */
+    resume_watchdog(power, WatchdogRestart);
+    trace(SuspendResumed, 0);
+    BoardStep failed = look_at_key();
+    restore_alarm(&g_alarm);
+    el2_setup_cpu(0);
+    el2_enable_icache();
+    restore_distributor((volatile uint32_t *)GICD_BASE, &g_distributor);
+    trace(SuspendLocal, 0);
+    if (!failed) failed = restore_board(&g_board, trace_step);
+    if (failed) trace(SuspendFailed, failed);
+    else trace(SuspendRestored, changed_clock(&g_board) << 8 | (board_read(RC + PcieStatus) & 0xff));
+    /* Without RP1 the kernel would stall at its first access. */
+    if (failed) restart_board();
+    restore_watchdog(power);
+    trace(SuspendKernel, 0);
+    g_early_wake = 0;
+    g_lost_power = 1;
+    enter_el1_kernel(g_resume_entry, g_resume_context);
+}
+
+/* SYSTEM_SUSPEND without power loss. The board keeps its power and memory. This core idles until a
  * wake source interrupts, which the kernel then takes like any other interrupt.
  * Without a wake source nothing could end the sleep, so it ends at once. */
 static uint64_t suspend(TrapFrame *frame) {
@@ -390,8 +580,10 @@ static uint64_t suspend(TrapFrame *frame) {
     if (cpu != 0) return PSCI_DENIED;
     for (unsigned i = 1; i < MAX_CPUS; ++i)
         if (!wait_until_parked(i)) return PSCI_DENIED;
-
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    g_lost_power = 0;
+    if (g_to_ram && !g_early_wake && !wake_line(gicd, g_wake_sources)) suspend_to_ram(entry, context);
+
     volatile uint32_t *power = (volatile uint32_t *)POWER_BASE;
     LineSet enabled;
     uart_puts("[EL2 sleep] suspend\n");
@@ -405,9 +597,14 @@ static uint64_t suspend(TrapFrame *frame) {
     /* The timer's event stream ends each WFE after about a millisecond. WFI would need the
      * CPU interface of the interrupt controller to let the wake source through. */
     __asm__ volatile("msr cnthctl_el2, %0\nisb" :: "r"(3ULL | 1ULL << 2 | 15ULL << 4));
-    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources)))
+    if (g_timed) trace(SuspendIdle, line);
+    const uint64_t begin = read_cntpct(), limit = read_cntfrq() * 30u;
+    while (!line && has_lines(g_wake_sources) && !(line = wake_line(gicd, g_wake_sources))) {
+        if (g_timed && read_cntpct() - begin > limit) break;
         __asm__ volatile("dsb sy\nwfe" ::: "memory");
+    }
     resume_watchdog(power, watchdog);
+    if (g_timed) trace(SuspendWoken, line);
     restore_interrupts(gicd, enabled);
     g_woken_by = line;
     uart_puts("[EL2 sleep] woken by interrupt "); uart_hex(line); uart_puts("\n");
@@ -511,6 +708,23 @@ static void el2_handle_sync_body(TrapFrame *tf, uint64_t esr) {
         } else if (fid == PECTIN_HVC_WAKE_EARLY) {
             g_early_wake = tf->x[2] ? (uint32_t)tf->x[1] : 0;
             tf->x[0] = 0;
+        } else if (fid == PECTIN_HVC_SLEEP_NOTE) {
+            if (g_timed) trace(SuspendKernel, (uint32_t)tf->x[1]);
+            tf->x[0] = 0;
+        } else if (fid == PECTIN_HVC_SUSPEND_TO_RAM && tf->x[1] == Timed) {
+            g_timed = 1;
+            g_to_ram = 0;
+            tf->x[0] = 0;
+        } else if (fid == PECTIN_HVC_SUSPEND_TO_RAM) {
+            /* Only a driver knows whether the bootloader and all other drivers support it. */
+            const int able = psci_smc4(PSCI_FEATURES, SYSTEM_SUSPEND64, 0, 0) == 0;
+            const int valid = (tf->x[1] <= Allow || tf->x[1] == Brief) && tf->x[2] < HeaderPins;
+            if (tf->x[1] == Brief) g_timed = 1;
+            g_to_ram = able && valid ? (uint32_t)tf->x[1] : 0;
+            g_key_pin = (uint32_t)tf->x[2];
+            tf->x[0] = able && valid ? 0ULL : (uint64_t)-1LL;
+        } else if (fid == PECTIN_HVC_LOST_POWER) {
+            tf->x[0] = g_lost_power;
         } else
 #endif
         if (fid == PECTIN_HVC_SPI_ROUTE) {
@@ -585,7 +799,6 @@ void el2_handle_unhandled(TrapFrame *tf) {
     for (;;) __asm__ volatile("wfe");
 }
 
-extern void enter_el1_kernel(uint64_t entry_pa, uint64_t x0_arg);
 
 void el2_secondary_main(uint64_t cpu_id) {
     if (cpu_id >= MAX_CPUS) { for (;;) __asm__ volatile("wfe"); }

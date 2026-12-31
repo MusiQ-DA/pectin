@@ -90,4 +90,7 @@ void take_over(uint32_t open_timeout) noexcept;
 /* Starts the watchdog if the firmware hasn't, and the service for watchdogd. */
 void start() noexcept;
 
+/* The first thing after a sleep. If the board was without power, the timer has forgotten the next interrupt. */
+void wake() noexcept;
+
 }  // namespace pectin::watchdog

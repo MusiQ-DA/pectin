@@ -108,7 +108,9 @@ bool is_ready() noexcept;
 // Switches the HEVC and ISP clocks on, once per start, after the caller has
 // validated the device tree. Then the decoder's version and registers are valid.
 [[nodiscard]] bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept;
+[[nodiscard]] bool hevc_clocks_hold_again() noexcept;  // after a loss of power
 bool hevc_clocks_live() noexcept;
+bool clocks_limited() noexcept;     // because of heat, for now
 bool hevc_clocks_owned() noexcept;  // the same without the momentary thermal limit
 bool get_physical_wh(uint32_t *out_w, uint32_t *out_h) noexcept;
 bool alloc_framebuffer(uint32_t width, uint32_t height, uint32_t depth, FramebufferInfo &out,

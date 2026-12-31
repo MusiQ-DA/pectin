@@ -8,6 +8,7 @@
 #include "buffer_use.hpp"
 #include "recovery.hpp"
 #include "platform.hpp"
+#include "power_plane.hpp"
 #include "vc_mailbox.hpp"
 #include "uart_log.hpp"
 
@@ -216,6 +217,7 @@ struct State {
     MappingChanges mappings;
     IOLock *lock;     /* protects BO table, VA allocator, pins (never held across HW execution) */
     IOLock *hw_lock;  /* serializes ALL V3D hardware registers (lock order: hw_lock > lock) */
+    bool asleep;      /* the GPU has no power: jobs wait, under hw_lock. See own_gpu(). */
     MmioRegion pm;
     MmioRegion sms;
     MmioRegion hub;
@@ -634,6 +636,38 @@ bool program_mmu_and_irqs() noexcept {
     g.hub.wr32(kMmuIllegalAddr, static_cast<uint32_t>(kV3dScratchPhys >> 12) | kMmuIllegalEnable);
     g.hub.wr32(kMmucControl, kMmucEnable);
     return g.mappings.synchronize(mmu_flush_all, true);
+}
+
+/* Takes the GPU from any state, also without power, to where HUB and CORE0 can be reached. */
+bool power_up(uint32_t &hz) noexcept {
+    mbox::set_clock_state(mbox::kClkV3d, 1u);
+    power::note(0x32u);
+    hz = mbox::restore_v3d_clock();
+    power::note(0x33u);
+    udelay(2000u);
+    power::note(0x37u);
+    if (g.pm.valid()) {
+        const uint32_t old = g.pm.rd32(kPmGrafx2712);
+        if ((old & kPmV3dRstn) == 0u) {
+            udelay(5u);
+            g.pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
+            udelay(10u);
+        }
+    }
+    power::note(0x38u);
+    const bool powered = transition(g.sms, Transition::Power, udelay);
+    power::note(0x34u);
+    const bool out = transition(g.sms, Transition::Reset, udelay);
+    power::note(0x35u);
+    if (!powered || !out)
+        vlog("[pectin:gpu] SMS power-on timeout (powered %d, out of reset %d)\n", powered ? 1 : 0, out ? 1 : 0);
+    return powered && out;
+}
+
+/* Everything that uses the GPU owns it for that time. Nobody can while the board sleeps. */
+void own_gpu() noexcept {
+    kpi_IOLockLock(g.hw_lock);
+    while (g.asleep) (void)kpi_IOLockSleep(g.hw_lock, &g.asleep, kThreadUnint);
 }
 
 bool reset_after_fault_locked() noexcept {
@@ -1192,31 +1226,12 @@ bool init() noexcept {
     g.pages.reset(holes);
     g.next_handle = 1u;
 
-    /* 1. Power & clock V3D via VideoCore Mailbox */
-    mbox::set_clock_state(mbox::kClkV3d, 1u);
-    const uint32_t v3d_actual = mbox::restore_v3d_clock();
-    udelay(2000u);
-
-    /* 2. Deassert PM_V3DRSTN */
-    if (g.pm.map(kPmBasePhys, 0x1000u)) {
-        const uint32_t old = g.pm.rd32(kPmGrafx2712);
-        if ((old & kPmV3dRstn) == 0u) {
-            udelay(5u);
-            g.pm.wr32(kPmGrafx2712, kPmPassword | old | kPmV3dRstn);
-            udelay(10u);
-        }
-    }
-
-    /* 3. Power up & reset V3D 7.1 SMS */
+    (void)g.pm.map(kPmBasePhys, 0x1000u);
     if (!g.sms.map(kV3dSmsPhys, 0x1000u)) return false;
-    const bool sms_up = transition(g.sms, Transition::Power, udelay);
-    const bool sms_out = transition(g.sms, Transition::Reset, udelay);
-    if (!sms_up || !sms_out) {   /* HUB and CORE0 are off limits while the block is in reset */
-        vlog("[pectin:gpu] SMS power-on timeout (powered %d, out of reset %d)\n", sms_up ? 1 : 0, sms_out ? 1 : 0);
-        return false;
-    }
+    uint32_t v3d_actual = 0u;
+    if (!power_up(v3d_actual)) return false;   /* HUB and CORE0 are off limits while the block is in reset */
 
-    /* 4. Map HUB & CORE0 and identify silicon */
+    /* Map HUB & CORE0 and identify silicon */
     if (!g.hub.map(kV3dHubPhys, 0x4000u) || !g.core0.map(kV3dCore0Phys, 0x6000u)) {
         klog("[pectin:gpu] failed to map HUB/CORE0\n");
         return false;
@@ -1248,7 +1263,7 @@ bool init() noexcept {
 
     if (g.hub_ident0 != 0x33443356u && g.ver < 41u) return false;
 
-    /* 5. Map 4 MiB flat 1-level MMU page table + 4 KiB scratch page */
+    /* Map 4 MiB flat 1-level MMU page table + 4 KiB scratch page */
     if (!g.pt_map.map(kV3dPtPhys, kV3dPtBytes) || !g.scratch_map.map(kV3dScratchPhys, 0x1000u)) {
         klog("[pectin:gpu] failed to map MMU page table / scratch\n");
         return false;
@@ -1286,7 +1301,7 @@ bool init() noexcept {
               static_cast<unsigned long long>(kV3dPtPhys),
               static_cast<unsigned long long>(kV3dScratchPhys));
 
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     if (auto *bo = create_bo_locked(TileOverflow::chunk)) {
         g.tiles.address = bo->gpu_va;
@@ -1298,6 +1313,51 @@ bool init() noexcept {
 }
 
 bool is_online() noexcept { return g.online; }
+
+/* The page table is in memory, so after a sleep only the GPU itself starts anew. A job that comes in
+ * between waits in own_gpu(). */
+void sleep() noexcept {
+    if (!g.online) return;
+    platform::ScopedIoLock held(g.hw_lock);
+    if (g.asleep) return;
+    power::Doing step(power::gpu);
+    g.asleep = true;
+    apply_v3d_irq_masks();
+    /* Its lines are level-triggered, and the handler can't ask a GPU without power about them. */
+    if (g.irq.enabled) {
+        (void)kpi_IOService_disableInterrupt(g.irq.nub, 0);
+        (void)kpi_IOService_disableInterrupt(g.irq.nub, 1);
+    }
+    power::note(0x30u);
+    /* In the order of Linux: nothing may be on its way to memory when the power goes. */
+    const bool idle = clean_gpu_caches() && stop_memory(g.hub, udelay);
+    if (!idle || !power_off(g.sms, udelay)) {
+        klog("[pectin:gpu] sleep: %s, stays on\n", idle ? "no power-off" : "still busy");
+        if (!idle) resume_memory(g.hub);
+        return;
+    }
+    power::note(0x31u);
+    mbox::set_clock_state(mbox::kClkV3d, 0u);
+    /* power_up() ends this reset. Without it, the bus stalls when the power comes back. */
+    if (g.pm.valid()) g.pm.wr32(kPmGrafx2712, kPmPassword | (g.pm.rd32(kPmGrafx2712) & ~kPmV3dRstn));
+}
+
+void wake() noexcept {
+    if (!g.online) return;
+    platform::ScopedIoLock held(g.hw_lock);
+    if (!g.asleep) return;
+    power::Doing step(power::gpu);
+    uint32_t hz = 0u;
+    const bool ready = g.recovery.attempt([&] { return power_up(hz); }, program_mmu_and_irqs, now_usec);
+    power::note(0x36u);
+    if (g.irq.enabled) {
+        (void)kpi_IOService_enableInterrupt(g.irq.nub, 0);
+        (void)kpi_IOService_enableInterrupt(g.irq.nub, 1);
+    }
+    g.asleep = false;
+    kpi_IOLockWakeup(g.hw_lock, &g.asleep, false);
+    klog("[pectin:gpu] wake: %s at %u MHz\n", ready ? "ready" : "NOT ready", hz / 1000000u);
+}
 
 void query_info(DeviceInfo &out) noexcept {
     mem_zero(&out, sizeof(out));
@@ -1485,7 +1545,7 @@ display::CopyResult present_iosurface_on_scanout(uint32_t surface_id, task_t tas
     };
     static Target targets[2][2]{};
     const uint64_t begin = now_usec();
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     const uint64_t hardware = now_usec();
     kpi_IOLockLock(g.lock);
     waits = {hardware - begin, now_usec() - hardware};
@@ -1590,7 +1650,7 @@ static bool lock_for_release(uintptr_t owner) noexcept {
     kpi_IOLockLock(g.lock);
     if (g.direct_owner != owner) return false;
     kpi_IOLockUnlock(g.lock);
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     return true;
 }
@@ -1752,7 +1812,7 @@ static uint32_t g_fb_stall_logs = 0u;
 
 bool submit_tfu(const TfuJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept {
     if (!g.online) return false;
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     const bool valid = job_buffer(owner, req.iia, 16, true) &&
                        job_buffer(owner, req.ioa, 16, true);
@@ -1810,7 +1870,7 @@ static uint32_t g_cl_fail_logs = 0u;
 
 bool submit_cl(const ClJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept {
     if (!g.online) return false;
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     const bool valid = validate_cl_job_locked(req, owner);
     if (valid) direct_begin_locked(owner);
@@ -1838,7 +1898,7 @@ bool submit_cl(const ClJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexc
 
 bool submit_cl_batch(const ClBatchReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept {
     if (!g.online || req.pre_sync_count > 32u || req.post_sync_count > 4u) return false;
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     if (!validate_cl_job_locked(req.cl, owner)) {
         kpi_IOLockUnlock(g.lock);
@@ -1899,7 +1959,7 @@ bool submit_cl_batch(const ClBatchReq &req, uintptr_t owner, uint64_t *elapsed_u
 
 bool submit_csd(const CsdJobReq &req, uintptr_t owner, uint64_t *elapsed_us) noexcept {
     if (!g.online) return false;
-    kpi_IOLockLock(g.hw_lock);
+    own_gpu();
     kpi_IOLockLock(g.lock);
     const uint64_t code_va = static_cast<uint64_t>(req.cfg[5]) & ~0x7ULL;
     const uint64_t unif_va = static_cast<uint64_t>(req.cfg[6]);
@@ -2187,7 +2247,7 @@ void worker_thread(void *) noexcept {
         bool ok = !job.cancelled && g.online;
         g.fault = JobFault::None;
         if (ok) {
-            kpi_IOLockLock(g.hw_lock);
+            own_gpu();
             g.fault = JobFault::None;   /* a direct job may have run in between */
             if (job.type == kJobTfu || job.type == kJobCsd) {
                 uint64_t dt = 0;

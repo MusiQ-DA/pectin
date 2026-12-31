@@ -32,6 +32,8 @@
 #include "dsi_rp1.hpp"
 #include "panel_cwu50.hpp"
 #include "brightness_uconsole.hpp"
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 #include "panel_size.hpp"
 #include "uconsole.hpp"
 #include "writeback.hpp"
@@ -263,15 +265,19 @@ inline uint32_t hvs_eof_bit(uint32_t ch) noexcept {
     return ch == 0u ? (1u << 2) : (ch == 1u ? (1u << 9) : (1u << 16));
 }
 
+/* Mask and clear all 32 L2 lines so firmware-enabled display/HDMI sources
+ * outside our handled bits cannot hold the shared level GIC SPI asserted. */
+void quiet_l2_intc(MmioRegion &reg) noexcept {
+    reg.wr32(kL2CpuMaskSet, 0xFFFFFFFFu);
+    reg.wr32(kL2CpuClear, 0xFFFFFFFFu);
+    (void)reg.rd32(kL2CpuMaskStat);
+}
+
 bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
                       uint32_t, IOInterruptHandlerFn handler,
                       MmioRegion &reg) noexcept {
     if (!reg.valid() && !reg.map(phys, 0x30u)) return false;
-    /* Mask and clear all 32 L2 lines so firmware-enabled display/HDMI sources
-     * outside our handled bits cannot hold the shared level GIC SPI asserted. */
-    reg.wr32(kL2CpuMaskSet, 0xFFFFFFFFu);
-    reg.wr32(kL2CpuClear, 0xFFFFFFFFu);
-    (void)reg.rd32(kL2CpuMaskStat);
+    quiet_l2_intc(reg);
     IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(dt_path);
     if (!entry) return false;
     auto *nub = static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService"));
@@ -391,6 +397,11 @@ struct UconsoleComposer {
     // fb_lock
     writeback::Requests requests{};
     bool resting = false;
+    bool asleep = false;   // the board sleeps or is about to. The thread stays away from the hardware
+    bool parked = false;   // and has noticed
+    bool unlit = false;    // the display is on, and its backlight waits for a new picture
+    uint64_t unlit_flips = 0u;     // the flips before that
+    uint64_t unlit_until = 0u;     // uptime. Then the backlight waits no longer
     // compose_thread()
     writeback::Outputs outputs{};
     writeback::Failures failures{};
@@ -1892,10 +1903,25 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
         if (d.fb_lock) {
             kpi_IOLockLock(d.fb_lock);
             d.blanked = blank;
+            // Before it was turned off, the display showed the desktop. macOS draws the lock screen when it is
+            // on again, so the backlight waits for that.
+            auto &c = g_composer;
+            if (blank || !c.active || !d.scan_owner || !brightness::blanked()) {
+                c.unlit = false;
+                brightness::set_blanked(blank);
+            } else if (!c.unlit) {
+                uint64_t now = 0u, delta = 0u;
+                kpi_clock_get_uptime(&now);
+                kpi_nanoseconds_to_absolutetime(500u * 1000000ull, &delta);
+                c.unlit = true;
+                c.unlit_flips = d.scan_stats.armed;
+                c.unlit_until = now + delta;
+            }
             if (!blank) commit_planes_locked(d);
             kpi_IOLockUnlock(d.fb_lock);
+        } else {
+            brightness::set_blanked(blank);
         }
-        brightness::set_blanked(blank);
         return true;
     }
     bool hvs_blanked = false;
@@ -3139,6 +3165,7 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     set_vslot(g_prov_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_prov_vptr, kpi::kSlotGetMetaClass, prov_getMetaClass);
+    set_vslot(g_prov_vptr, kpi::kSlotSetPowerState, panel_setPowerState);
     auto *prov = static_cast<IOService *>(g_prov_instance);
     kpi_IOService_ctor(prov, g_prov_meta.as_meta());
     install_vptr(prov, g_prov_vptr);
@@ -3173,6 +3200,8 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
         platform::ScopedIoLock held(d.fb_lock);
         commit_planes_locked(d);
     }
+    if (power::join(prov)) suspend::can_resume(suspend::display);
+    else klog("[pectin:uconsole] display not in the power plane: it stays on in sleep\n");
     return d.mfb_instance != nullptr || g_boot_fb != nullptr;
 }
 

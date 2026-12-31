@@ -217,6 +217,39 @@ void test_wake_press() {
     assert(!wake.missed(false, false, Edge::None) && !wake.missed(false, true, Edge::None));
 }
 
+/* What macOS is told of one press on the uConsole, and when. */
+std::vector<std::pair<ShortPress::Tell, uint64_t>> tap(uint64_t held_ms, bool dark) {
+    Debouncer d;
+    d.reset(ms(kDefaultDebounceMs));
+    ShortPress press;
+    std::vector<std::pair<ShortPress::Tell, uint64_t>> out;
+    uint64_t at = 0;
+    for (uint64_t t = 0; t < ms(20000); t += ms(kDefaultPollMs)) {
+        const bool pressed = t >= ms(1000) && t < ms(1000 + held_ms);
+        const Edge e = d.step(pressed, t, &at);
+        const auto what = press.step(e, pressed, dark, t);
+        if (what != ShortPress::Tell::nothing) out.push_back({what, t});
+    }
+    assert(!press.busy());
+    return out;
+}
+
+void test_short_press() {
+    using Tell = ShortPress::Tell;
+    for (uint64_t held = 100; held <= 6000; held += 20) {
+        const auto lit = tap(held, false), dark = tap(held, true);
+        assert(dark.size() == 1 && dark[0].first == Tell::display_on && dark[0].second < ms(1100));
+        if (lit.size() == 1) {
+            assert(lit[0].first == Tell::lock && held <= 1020);
+            continue;
+        }
+        /* loginwindow would put the system to sleep after less than 1.5 s. */
+        assert(held >= 980 && lit.size() == 2 && lit[0].first == Tell::down && lit[1].first == Tell::up);
+        assert(lit[1].second - lit[0].second >= ms(1600) && lit[1].second >= ms(1000 + held));
+    }
+    assert(tap(0, false).empty() && tap(0, true).empty());
+}
+
 /* The driver as it runs: an interrupt starts the timer, which samples until the line has settled. */
 std::vector<Edge> run_interrupts(const Line &line, uint64_t until_us, EdgeSelect sel) {
     Debouncer d;
@@ -267,6 +300,7 @@ int main() {
     test_loginwindow_windows();
     test_wake_press();
     test_interrupts();
-    printf("pwrbtn host tests: 14/14 passed\n");
+    test_short_press();
+    printf("pwrbtn host tests: 15/15 passed\n");
     return 0;
 }

@@ -31,6 +31,14 @@ struct Bank {
     unsigned read(unsigned n) const { return (control.rd32(8*n) >> 17) & 1; }
     void clear(unsigned n) { control.wr32(ctrl(n), control.rd32(ctrl(n)) | (1u<<28)); }
     unsigned edges(unsigned n) const { return (control.rd32(8*n) >> 20) & 3; }
+    // An interrupt for as long as the pin is low. silence() keeps the pin's setup.
+    void interruptWhileLow(unsigned n) {
+        control.wr32(ctrl(n), (control.rd32(ctrl(n)) & ~(15u<<20)) | (1u<<22));
+        listen(n);
+    }
+    void listen(unsigned n) { control.wr32(0x211c, bit(n)); }
+    void silence(unsigned n) { control.wr32(0x311c, bit(n)); }
+    bool interrupting(unsigned n) const { return control.rd32(0x124) & bit(n); }
     void restore(unsigned n, SavedPin s) {
         pads.wr32(pad(n),s.pad | 128);
         drive(n,false);

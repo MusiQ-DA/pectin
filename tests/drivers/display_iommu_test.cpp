@@ -148,15 +148,19 @@ void issue(volatile uint32_t *,unsigned,uint32_t) noexcept {
 }
 uint32_t apb(volatile uint32_t *,unsigned at) noexcept { return at==60 ? 0x202u : at==56 ? 0u : 7u; }
 }
+namespace { bool converter_back=true, limited=false; unsigned clocks_again=0; }
 namespace pectin::hevc::isp {
 bool untouched() noexcept { return true; }
 bool start() noexcept { return true; }
+bool resume() noexcept { return converter_back; }
 bool run(const Job &,uint32_t &us) noexcept { us=1; std::this_thread::sleep_for(std::chrono::microseconds(30)); return true; }
 }
 namespace pectin::mbox {
 void query_telemetry(Telemetry &t) noexcept { t={}; t.board_rev=1u<<23|4u<<12; t.temp_millic=50000; }
-bool hevc_clocks_hold(uint32_t &v,volatile uint32_t *&m) noexcept { v=0x202; m=apb_words; return true; }
+bool hevc_clocks_hold(uint32_t &v,volatile uint32_t *&m) noexcept { v=0x202; m=apb_words; return !limited; }
+bool hevc_clocks_hold_again() noexcept { ++clocks_again; return true; }
 bool hevc_clocks_live() noexcept { return true; }
+bool clocks_limited() noexcept { return limited; }
 bool hevc_clocks_owned() noexcept { return true; }
 }
 extern "C" {
@@ -223,7 +227,14 @@ int run_case(const char *name) {
         CHECK(!sound() && !iommu::map(0,descriptor(a),uhd) && reg(Reg::control4)==hw::bus::operating && !engine::start());
         return 0;
     }
-    if (!std::strcmp(name,"decoder-first")) CHECK(engine::start() && decode()==Ran::done);
+    engine::resume();                           // never used: a sleep leaves it alone
+    CHECK(engine::usable() && !clocks_again);
+    if (!std::strcmp(name,"decoder-first")) {
+        limited=true;   // cooling down: refused for now, not for good
+        CHECK(!engine::start() && engine::usable());
+        limited=false;
+        CHECK(engine::start() && decode()==Ran::done);
+    }
     CHECK(passes(1ull<<30) && passes((16ull<<30)-1) && sound());
     CHECK(iommu::map(0,descriptor(a),uhd) && sound());
     CHECK(reg(Reg::control4)==hw::bus::operating && passes(0) && passes((16ull<<30)-1) && !passes(iommu::base));
@@ -235,6 +246,18 @@ int run_case(const char *name) {
     shows(0,*c,6225920); shows(1,*b,uhd);
     CHECK(!iommu::map(3,descriptor(a),uhd) && !iommu::map(0,descriptor(big),iommu::window_bytes) && !iommu::map(0,nullptr,1));
     CHECK(sound() && decode()==Ran::done);
+    // A sleep took the power. EL2 has brought the translation back, the decoder's own registers are at reset.
+    irq=0x444444u;
+    engine::resume();
+    CHECK(engine::usable() && clocks_again==1 && sound() && decode()==Ran::done);
+    shows(0,*c,6225920); shows(1,*b,uhd);
+    if (!std::strcmp(name,"not-back") || !std::strcmp(name,"untranslated")) {
+        if (name[0]=='n') converter_back=false;
+        else reg(Reg::control)=0;
+        engine::resume();
+        CHECK(!engine::usable() && decode()==Ran::dead);
+        return 0;
+    }
     if (!std::strcmp(name,"fault")) {           // a read that hit nothing: refused, and the decoder stops
         reg(Reg::control4)|=1u<<20;
         CHECK(!sound() && !iommu::map(0,descriptor(a),uhd) && decode()==Ran::dead);

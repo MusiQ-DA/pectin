@@ -8,6 +8,8 @@
 #include "rp1.hpp"
 #include "platform.hpp"
 #include "uart_log.hpp"
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 
 namespace pectin::header {
 extern "C" void kpi_IOService_detach(IOService *, IOService *);
@@ -396,6 +398,31 @@ void publishControllers(Controller &b) {
         }
     }
 }
+
+// A sleep can take RP1's power, and with it the setup of the pins that apps have claimed. An app's output then goes back
+// to the level from before. Pins that the board uses itself belong to their drivers.
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    const auto event=power::event(type,argument);
+    auto &b=*board;
+    if (event==power::Event::falls_asleep) {
+        platform::ScopedIoLock guard(b.lock);
+        for (unsigned i=0;i<pinCount;++i) b.asleep[i]=b.bank.save(i);
+    } else if (event==power::Event::wakes && power::lost_power()) {
+        platform::ScopedIoLock guard(b.lock);
+        for (unsigned i=0;i<pinCount;++i) {
+            if (b.claims.reserved&bit(i)) continue;
+            EdgeGuard events;
+            b.bank.restore(i,b.asleep[i]);
+            if (b.watched&bit(i)) b.bank.listen(i);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+// The serial ports, I2C and SPI don't set up their controllers again.
+bool only_pins(const Controller &b) {
+    return !b.config.uarts && !b.config.i2cHz && !b.config.spiHz[0] && !b.config.spiHz[1];
+}
 } // namespace
 
 void start() noexcept {
@@ -445,5 +472,27 @@ void start() noexcept {
     } else c.uarts=0;
     publishControllers(b);
     publishTargets(b);
+    if (b.edgeLock && kpi_registerPrioritySleepWakeInterest(system_power,nullptr,nullptr) && only_pins(b))
+        suspend::can_resume(suspend::header);
+}
+
+bool watch_board(unsigned pin, void (*handler)()) noexcept {
+    if (!board || !handler || board->boardHandler || !(board->irq.enabled & 1u) ||
+        !(board->claims.reserved & bit(pin))) return false;
+    EdgeGuard guard;
+    board->boardPin = pin;
+    board->boardHandler = handler;
+    board->bank.interruptWhileLow(pin);
+    return true;
+}
+
+void watch_board_again() noexcept {
+    EdgeGuard guard;
+    board->bank.interruptWhileLow(board->boardPin);
+}
+
+void listen_to_board() noexcept {
+    EdgeGuard guard;
+    board->bank.listen(board->boardPin);
 }
 } // namespace pectin::header

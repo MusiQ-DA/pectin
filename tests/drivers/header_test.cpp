@@ -99,6 +99,17 @@ int main(){
     assert(claims.claim(pins,17,&owner,1,false,false));
     pins.control.wr32(17*8,3u<<20);
     assert(pins.edges(17)==3 && (pins.pads.rd32(72)&12)==8);
+    Bank<Registers> low{};
+    low.control.wr32(2*8+4,(3u<<20)|0x85);
+    low.control.wr32(0x11c,bit(5));
+    low.interruptWhileLow(2);
+    assert(low.control.rd32(2*8+4)==((1u<<22)|0x85) && low.control.rd32(0x11c)==(bit(5)|bit(2)));
+    low.silence(2);
+    assert(low.control.rd32(0x11c)==bit(5) && low.control.rd32(2*8+4)==((1u<<22)|0x85));
+    low.listen(2);
+    assert(low.control.rd32(0x11c)==(bit(5)|bit(2)) && !low.interrupting(2));
+    low.control.wr32(0x124,bit(2));
+    assert(low.interrupting(2) && !low.interrupting(5));
     RP1Request r{};
     assert(!valid(0,r)); r.version=1;
     assert(valid(0,r) && !valid(99,r));

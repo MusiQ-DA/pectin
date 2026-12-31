@@ -4,12 +4,27 @@
 // Both enter the same stack and vector setup. Only the initial primary
 // may clear the shared zero-initialized storage.
 .section .cpu_entry, "ax"
-.global _start, el2_secondary_trampoline, enter_el1_kernel
+.global _start, el2_secondary_trampoline, el2_resume_trampoline, el2_off_trampoline, enter_el1_kernel
 _start:
     mrs     x0, mpidr_el1
     uxtb    w0, w0
     mov     x4, x0
     b       .Lattach
+// Firmware continues core 0 here after a suspend to RAM. Memory is as it was.
+el2_resume_trampoline:
+    adr     x1, __stack_top
+    mov     sp, x1
+    adr     x1, el2_vectors
+    msr     vbar_el2, x1
+    isb
+    bl      el2_resume_main
+    b       .Lpark
+// PSCI CPU_OFF, for a core that only came on to be turned off.
+el2_off_trampoline:
+    movz    w0, #0x8400, lsl #16
+    movk    w0, #0x0002
+    smc     #0
+    b       .Lpark
 el2_secondary_trampoline:
     mov     x4, #1
 .Lattach:

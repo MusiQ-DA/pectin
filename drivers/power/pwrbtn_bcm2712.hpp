@@ -83,6 +83,8 @@ inline constexpr uint32_t pin_pull(const PinFields &f, uint32_t pull_word) noexc
 inline constexpr uint32_t kHidPageConsumer = 0x0Cu;       /* kHIDPage_Consumer */
 inline constexpr uint32_t kHidUsageConsumerControl = 0x01u; /* primary usage of the service */
 inline constexpr uint32_t kHidUsagePower = 0x30u;         /* kHIDUsage_Csmr_Power */
+inline constexpr uint32_t kHidUsageMenu = 0x40u;          /* kHIDUsage_Csmr_Menu, the key with Touch ID */
+inline constexpr uint16_t kHidPhaseBegan = 1u, kHidPhaseEnded = 4u;
 inline constexpr uint32_t kHidEventTypeKeyboard = 3u;     /* kIOHIDEventTypeKeyboard (copyEvent) */
 inline constexpr uint32_t kHidFieldKeyboardUsagePage = 0x30000u; /* IOHIDEventFieldBase(keyboard) + 0 */
 inline constexpr uint32_t kHidFieldKeyboardUsage = 0x30001u;     /* IOHIDEventFieldBase(keyboard) + 1 */
@@ -203,6 +205,44 @@ struct WakePress {
     }
 };
 
+/* What a press means on the uConsole, whose key is easily pressed by accident. A short one locks
+ * the screen, like the key with Touch ID, or turns the display on again. It never puts the system to sleep, as
+ * loginwindow does after a press of the power key of 0.35 to 1.5 seconds. So macOS hears of a press only once it is a long one, and then
+ * for as long as loginwindow needs to show its shutdown dialog. */
+struct ShortPress {
+    static constexpr uint64_t kLongUs = 1000000ULL, kDialogUs = 1700000ULL;
+    enum class Tell : uint8_t { nothing, display_on, lock, down, up };
+    enum class At : uint8_t { idle, waiting, told } at = At::idle;
+    uint64_t since_us = 0ULL;
+
+    bool busy() const noexcept { return at != At::idle; }
+
+    /* After each debouncer step. dark: the display is off, or this press ended a sleep. */
+    Tell step(Edge edge, bool pressed, bool dark, uint64_t now_us) noexcept {
+        if (at == At::idle) {
+            if (edge != Edge::Press) return Tell::nothing;
+            if (dark) return Tell::display_on;
+            at = At::waiting;
+            since_us = now_us;
+            return Tell::nothing;
+        }
+        const uint64_t passed = now_us - since_us;
+        if (at == At::waiting) {
+            if (edge == Edge::Release) {
+                at = At::idle;
+                return Tell::lock;
+            }
+            if (passed < kLongUs) return Tell::nothing;
+            at = At::told;
+            since_us = now_us;
+            return Tell::down;
+        }
+        if (pressed || passed < kDialogUs) return Tell::nothing;
+        at = At::idle;
+        return Tell::up;
+    }
+};
+
 /* Press statistics published in the I/O Registry. */
 struct PressStats {
     uint32_t presses = 0u;
@@ -223,5 +263,7 @@ struct PressStats {
  * PectinPi5PowerButton (IOHIDEventService) under IOResources and starts sampling PWR_GPIO.
  * Returns false (and leaves the hardware untouched) when disabled or when the line is not an input. */
 bool start() noexcept;
+/* After start(): the button can end a sleep of the board. */
+bool ends_sleep() noexcept;
 
 }  // namespace pectin::pwrbtn

@@ -61,6 +61,7 @@ struct State {
     bool usb_c_device;
     bool dummy_audio;
     supply::Supply supply;
+    bool suspends_to_ram;
     sd::Queueing sd_queueing;
     header::Config ports;
     bool have_boot_mode;
@@ -449,6 +450,8 @@ const char *read_firmware_fdt() noexcept {
         g.usb_c_device = usb::port::enabled(tree);
         g.dummy_audio = firmware::loads(tree.get("/chosen", "bootargs"), "snd_dummy");
         g.supply = supply::read(tree);
+        g.suspends_to_ram = firmware::cells(tree.get("/chosen/bootloader", "suspend-to-ram"), {1u}) &&
+            firmware::text(tree.get("/soc@107c000000/pinctrl@7d504100", "compatible"), "brcm,bcm2712d0-pinctrl");
         g.sd_queueing = sd::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
@@ -581,6 +584,7 @@ const led::Config &activity_led() noexcept { return g.act_led; }
 bool usb_c_device() noexcept { return g.usb_c_device; }
 bool dummy_audio() noexcept { return g.dummy_audio; }
 
+bool suspends_to_ram() noexcept { return g.suspends_to_ram; }
 const supply::Supply &power_supply() noexcept { return g.supply; }
 
 sd::Queueing sd_queueing() noexcept { return g.sd_queueing; }

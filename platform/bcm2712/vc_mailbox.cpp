@@ -27,7 +27,7 @@ namespace {
  * optional initramfs (0x08000000), and XNU RAM (0x40000000+). */
 inline constexpr uint64_t kVcMboxPhys  = 0x107c013880ULL;
 inline constexpr uint64_t kMboxDmaPhys = 0x06000000ULL;
-inline constexpr uint32_t kMboxDmaBytes = 0x1000u;   /* mapped DMA arena; bounds one property call */
+inline constexpr uint32_t kMboxDmaBytes = 0xfc0u;    /* bounds one property call. The rest of the page is EL2's, see kernel/shim/board.h */
 
 inline constexpr uint32_t kMboxRegRead   = 0x00u;
 inline constexpr uint32_t kMboxRegStatus = 0x18u;
@@ -237,6 +237,12 @@ bool call_property_locked(uint32_t *words, uint32_t count) noexcept {
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
+    /* A board that fell asleep in between: EL2 asked the firmware too, and has thrown our reply away. The
+     * answer itself is in the buffer. */
+    if (!ok && (dst[1] & 0x80000000u) && (g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
+        ++g_owed_replies;   /* should it come after all, it is not the next call's */
+        ok = true;
+    }
     if (!ok) {
         ++g_owed_replies;   /* the firmware may still answer: drain it next time */
         log_failure("no reply", tag, g.reg.rd32(kMboxRegStatus));
@@ -351,19 +357,20 @@ bool hold_enable(uint32_t id) noexcept {
     return i<n-4u && clock_hz(text,r.hz);
 }
 
-HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
+HoldResult hold_once(HoldReport &r,uint32_t id,bool again=false) noexcept {
     if (!hold_health(r,id)) return HoldResult::healthReply;
-    if (!r.temperature || r.temperature>=75000u || (r.throttle & 0xffffu) ||
-        __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::healthUnsafe;
+    // After a sleep the clock has to come back at any temperature. Jobs are refused while it is hot.
+    if (!again && (!r.temperature || r.temperature>=75000u || (r.throttle & 0xffffu) ||
+        __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE))) return HoldResult::healthUnsafe;
     if (!clock_pair(r.initial,id) || r.initial.rate>r.maximum) return HoldResult::initialState;
-    if (id==kClkHevc && (r.maximum!=910000000u || r.initial.rate!=500000000u)) return HoldResult::initialState;
+    if (id==kClkHevc && (r.maximum!=910000000u || (r.initial.rate!=500000000u && !(again && r.initial.rate==r.maximum)))) return HoldResult::initialState;
     // The decoder needs its full rate, the ISP keeps the one it has. Firmware counts
     // a clock as on only after a request for a rate, the state alone is not enough.
     // No disable, zero rate or retry.
     const uint32_t rate=id==kClkHevc ? r.maximum : r.initial.rate;
     uint32_t m[9]={36u,0u,kTagSetClockRate,12u,0u,id,rate,0u,0u};
     kpi_IOLockLock(g.lock);
-    const bool ok=!__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE) && call_property_locked(m,9u);
+    const bool ok=(again || !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) && call_property_locked(m,9u);
     kpi_IOLockUnlock(g.lock);
     if (!ok || m[0]!=36u || m[1]!=0x80000000u || m[2]!=kTagSetClockRate ||
         m[3]!=12u || m[4]!=0x80000008u || m[5]!=id || m[6]!=rate || m[8])
@@ -374,7 +381,7 @@ HoldResult hold_once(HoldReport &r,uint32_t id) noexcept {
     if (!r.hz) return HoldResult::measureValue;
     if (!clock_pair(r.final,id) || !r.final.state || r.final.rate!=r.enabled.rate)
         return HoldResult::finalState;
-    if (__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::thermalChanged;
+    if (!again && __atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE)) return HoldResult::thermalChanged;
     return HoldResult::ok;
 }
 
@@ -513,6 +520,7 @@ bool init() noexcept {
 }
 
 bool is_ready() noexcept { return g.ready; }
+bool clocks_limited() noexcept { return clock_limited(); }
 
 bool hevc_clocks_owned() noexcept {
     const bool is_bcm2712 = ((g.board_rev & (1u << 23)) != 0u) && (((g.board_rev >> 12) & 0xfu) == 4u);
@@ -521,6 +529,18 @@ bool hevc_clocks_owned() noexcept {
 bool hevc_clocks_live() noexcept {
     return hevc_clocks_owned() && !__atomic_load_n(&g.thermal_throttled,__ATOMIC_ACQUIRE);
 }
+static bool hold_both(bool again) noexcept {
+    static constexpr uint32_t clocks[]={kClkHevc,kClkIsp};
+    for (const auto id : clocks) {
+        HoldReport r{};
+        const auto result=static_cast<uint32_t>(hold_once(r,id,again));
+        klog("[pectin:hevc] clock %u result=%u state=%u/%u/%u rate=%u/%u hz=%u\n",id,result,
+             r.initial.state,r.enabled.state,r.final.state,r.initial.rate,r.final.rate,r.hz);
+        if (result) return false;
+    }
+    return true;
+}
+bool hevc_clocks_hold_again() noexcept { return hevc_clocks_owned() && hold_both(true); }
 bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept {
     if (!g.ready) return false;
     // Serialize ownership with any generic setter already on the mailbox.
@@ -530,14 +550,7 @@ bool hevc_clocks_hold(uint32_t &version,volatile uint32_t *&mapping) noexcept {
     kpi_IOLockUnlock(g.lock);
     MmioRegion regs;
     if (taken || !hevc_clocks_live() || !regs.map(hevc::codec_base,65536u)) return false;
-    static constexpr uint32_t clocks[]={kClkHevc,kClkIsp};
-    for (const auto id : clocks) {
-        HoldReport r{};
-        const auto result=static_cast<uint32_t>(hold_once(r,id));
-        klog("[pectin:hevc] clock %u result=%u state=%u/%u/%u rate=%u/%u hz=%u\n",id,result,
-             r.initial.state,r.enabled.state,r.final.state,r.initial.rate,r.final.rate,r.hz);
-        if (result) return false;
-    }
+    if (!hold_both(false)) return false;
     version=regs.rd32(hevc::version_offset);
     mapping=reinterpret_cast<volatile uint32_t *>(regs.raw());
     return true;

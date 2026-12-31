@@ -107,6 +107,7 @@ inline constexpr uint32_t kFrameStride = 2048u;  /* a stream owns kFrameSlots of
 static_assert(kParts * kPartStride <= kFrameStride);
 
 enum class Speed : uint8_t { Full = 0, Low = 1, High = 2 };
+
 enum class Type : uint8_t { Control = 0, Isochronous = 1, Bulk = 2, Interrupt = 3 };
 enum class Pid : uint8_t { Data0 = 0, Data1 = 2, Setup = 3 };
 enum class Status : uint8_t { Busy, Done, Nak, Stall, Error, Babble, BusError, Aborted, Missed };
@@ -130,6 +131,8 @@ struct Transfer {
 };
 
 struct Result {
+    uint32_t why = 0u;             /* HCINT of the last halt */
+    bool completing = false;       /* it was a complete-split */
     Status status = Status::Aborted;
     uint32_t actual = 0u;
     Pid next = Pid::Data0;
@@ -575,7 +578,13 @@ private:
         bus_->wr32(hcdma(ch), t.dma + c.result.actual);
         uint32_t character = characteristics(t.target, t.in) | kCharEnable;
         /* Periodic transactions go out in the next microframe. */
-        if (t.target.type == Type::Interrupt && !(frame() & 1u)) character |= kCharOddFrame;
+        if (t.target.type == Type::Interrupt) {
+            const uint32_t now = frame();
+            if (!(now & 1u)) character |= kCharOddFrame;
+            /* The hub talks to the device in the microframe after the start-split, and holds the answer
+             * for the next one only. */
+            if (c.split && !complete) c.complete_at = static_cast<uint8_t>((now + 3u) & 7u);
+        }
         bus_->wr32(hcchar(ch), character);
     }
 
@@ -585,6 +594,7 @@ private:
         c.phase = Phase::Idle;
         c.result.status = status;
         c.result.next = c.pid;
+        c.result.completing = c.completing;
         return true;
     }
 
@@ -607,6 +617,7 @@ private:
         bus_->wr32(hcint(ch), why);
         if (c.phase != Phase::Running || !(why & kChHalted)) return false;
         const uint32_t size = bus_->rd32(hctsiz(ch));
+        c.result.why = why;
         if (why & kChAhbError) return finish(ch, Status::BusError);
         if (c.aborting && !(why & kChTransferDone)) return finish(ch, Status::Aborted);
         if (why & kChStall) return finish(ch, Status::Stall);
@@ -643,6 +654,15 @@ private:
         return failed(ch);
     }
 
+    /* Under load the last halt may be seen so late that the next start of frame is too late. */
+    void completeSoon(unsigned ch) noexcept {
+        if (due(ch, frame())) launch(ch, true);
+        else wait(ch, Phase::WaitComplete);
+    }
+    bool due(unsigned ch, uint32_t now) const noexcept {
+        return ch_[ch].transfer.target.type != Type::Interrupt || ((now + 1u - ch_[ch].complete_at) & 7u) < 4u;
+    }
+
     bool haltSplit(unsigned ch, uint32_t why, uint32_t size) noexcept {
         auto &c = ch_[ch];
         const auto &t = c.transfer;
@@ -662,8 +682,7 @@ private:
             if (!(why & (kChAck | kChTransferDone))) return failed(ch);
             c.not_yet = 0u;
             if (periodic) {
-                c.complete_at = static_cast<uint8_t>(((bus_->rd32(kHfnum) & 7u) + 2u) & 7u);
-                wait(ch, Phase::WaitComplete);
+                completeSoon(ch);
             } else {
                 launch(ch, true);
             }
@@ -676,10 +695,15 @@ private:
             return false;
         }
         if (why & kChNyet) {
-            /* Periodic: at most three complete-splits. Others: give the device time. */
-            if (++c.not_yet >= (periodic ? 3u : 400u)) return failed(ch);
-            c.complete_at = static_cast<uint8_t>((bus_->rd32(kHfnum) + 1u) & 7u);
-            wait(ch, Phase::WaitComplete);
+            /* Periodic: at most three complete-splits, then the frame is over. As on Linux that is not an
+             * error: under load an answer may come too late. Others: give the device time. */
+            if (++c.not_yet >= (periodic ? 3u : 400u)) return periodic ? finish(ch, Status::Nak) : failed(ch);
+            if (!periodic) {
+                wait(ch, Phase::WaitComplete);
+                return false;
+            }
+            c.complete_at = static_cast<uint8_t>((c.complete_at + 1u) & 7u);
+            completeSoon(ch);
             return false;
         }
         if (!(why & (kChAck | kChTransferDone))) return failed(ch);
@@ -859,7 +883,6 @@ private:
         }
         for (unsigned i = 0u; i < channels_; ++i) {
             auto &c = ch_[i];
-            const bool periodic = c.transfer.target.type == Type::Interrupt;
             switch (c.phase) {
             case Phase::WaitStart:
                 /* The start-split goes out in microframe 0 to 2, so that its
@@ -871,7 +894,7 @@ private:
                 launch(i, false);
                 break;
             case Phase::WaitComplete:
-                if (!periodic || ((now + 1u - c.complete_at) & 7u) < 4u) launch(i, true);
+                if (due(i, now)) launch(i, true);
                 else waiting = true;
                 break;
             default:

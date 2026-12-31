@@ -233,8 +233,9 @@ bool healthy() noexcept {
 bool start() noexcept {
     if (!usable()) return false;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)==running) return true;
-    // Up to here a refusal can be repeated later. No decoder access yet.
-    if (!healthy()) return false;
+    // Up to here a refusal can be repeated later. No decoder access yet. The clocks stay limited until the
+    // board is a few degrees cooler than healthy() asks for.
+    if (!healthy() || mbox::clocks_limited()) return false;
     if ((!root && !table(root,root_page)) || (!fault && !table(fault,illegal_page)) ||
         !hw::bus::map_once()) return false;
     // Both clocks are requested once per boot. From here every failure is final.
@@ -266,6 +267,22 @@ bool start() noexcept {
     klog("[pectin:hevc] service ready\n");
     return true;
 }
+static bool restart() noexcept {
+    if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running) return true;
+    MUST(mbox::hevc_clocks_hold_again());
+    irqbus::write(0);
+    MUST(!irqbus::read() && irqbus::apb(apb,60)==0x202u);
+    asked=0;
+    {
+        // EL2 has brought the translation back, see kernel/shim/board.h.
+        Gate g;
+        MUST(alone() && translating() && clean());
+    }
+    MUST(isp::resume());
+    klog("[pectin:hevc] wake: ready\n");
+    return true;
+}
+void resume() noexcept { (void)restart(); }
 bool isolate(Space &s) noexcept {
     if (!s.reachable) return true;
     if (__atomic_load_n(&life,__ATOMIC_ACQUIRE)!=running || current!=&s) return false;

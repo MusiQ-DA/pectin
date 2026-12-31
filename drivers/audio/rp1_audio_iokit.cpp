@@ -1,3 +1,5 @@
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 #include "rp1_audio_output.hpp"
 #include "rp1_audio.hpp"
 #include "ioaudio.hpp"
@@ -385,6 +387,41 @@ bool make() noexcept {
     return true;
 }
 
+bool start_clock_and_dma() noexcept {
+    /* The amplifiers stay off until something plays. */
+    g->pins.mux(uconsole::kPaEnablePin, uconsole::kCtrlFuncselGpio, RP1NoPull, true, false);
+    g->pins.mux(uconsole::kHpDetPin, uconsole::kCtrlFuncselGpio, RP1NoPull);
+    return clock::start(g->clocks, sleep_us) && controller().reset(sleep_us);
+}
+
+void start_output() noexcept {
+    /* Both outputs are low when the pins change over, and then rise slowly. */
+    out::configure(g->block);
+    g->pins.mux(uconsole::kPwm0Pin, kPwmFunction, RP1NoPull);
+    g->pins.mux(uconsole::kPwm1Pin, kPwmFunction, RP1NoPull);
+    out::unmute(g->block);
+}
+
+/* The sleep may have taken the power. Sound that played on into it has lost its DMA, which the engine's
+ * watchdog sees: it stops the engine, and the next client starts it again. */
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
+    power::Doing step(power::audio);
+    if (__atomic_load_n(&g->running, __ATOMIC_ACQUIRE)) g->fault = 1u;
+    const bool ready = start_clock_and_dma();
+    if (ready) start_output();
+    else g->fault = 1u;
+    if (jack_interrupts()) {
+        /* The pin's setup is gone, and the plug may have moved meanwhile. The monitor looks at it again. */
+        header::watch(uconsole::kHpDetPin, true);
+        header::EdgeGuard guard;
+        ++header::board->events[uconsole::kHpDetPin].rising;
+        (void)kpi_thread_wakeup_prim(g->event, false, kThreadAwakened);
+    }
+    klog("[pectin:audio] wake: %s\n", ready ? "ready" : "NOT ready");
+    return kIOReturnSuccess;
+}
+
 /* Returns the step that failed, or 0. */
 uint32_t bring_up() noexcept {
     const uint64_t base = rp1::base();
@@ -393,27 +430,22 @@ uint32_t bring_up() noexcept {
         !g->pins.control.map(base + uconsole::kGpioBank0Offset, 0x4000u) ||
         !g->pins.rio.map(base + uconsole::kRioBank0Offset, 0x4000u) ||
         !g->pins.pads.map(base + uconsole::kPadsBank0Offset, 0x80u)) return 1u;
-    /* The amplifiers stay off until something plays. */
-    g->pins.mux(uconsole::kPaEnablePin, uconsole::kCtrlFuncselGpio, RP1NoPull, true, false);
-    g->pins.mux(uconsole::kHpDetPin, uconsole::kCtrlFuncselGpio, RP1NoPull);
     if (!g->memory.alloc(kRingBytes + 4096u)) return 2u;
     g->ring_bus = platform::phys_to_rp1_dma(g->memory.phys);
-    if (!clock::start(g->clocks, sleep_us)) return 3u;
-    if (!controller().reset(sleep_us)) return 4u;
+    if (!start_clock_and_dma()) return 3u;
     if (!connect_interrupt()) return 5u;
-    /* Both outputs are low when the pins change over, and then rise slowly. */
-    out::configure(g->block);
-    g->pins.mux(uconsole::kPwm0Pin, kPwmFunction, RP1NoPull);
-    g->pins.mux(uconsole::kPwm1Pin, kPwmFunction, RP1NoPull);
-    out::unmute(g->block);
+    start_output();
     (void)read_jack();
     if (!make()) return 6u;
-    return publish(g_classes, "PectinRP1Audio", "raspberrypi,rp1-audio-out") ? 0u : 7u;
+    return publish(g_classes, "PectinRP1Audio", "raspberrypi,rp1-audio-out") &&
+           kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ? 0u : 7u;
 }
 
 void start(void *) noexcept {
     const uint32_t failed = bring_up();
     trace("audio: ready", failed, g->clocks.rd32(clock::kPllInt));
+    /* Output that never started has nothing to bring back. */
+    if (failed != 7u) suspend::can_resume(suspend::audio);
     if (!failed) monitor(nullptr);
 }
 

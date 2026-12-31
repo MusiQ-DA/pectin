@@ -35,7 +35,11 @@ inline uint64_t now_usec() noexcept { return test_clock_us; }
 inline void mem_zero(void *bytes, size_t count) noexcept { std::memset(bytes, 0, count); }
 inline void mem_copy(void *to, const void *from, size_t count) noexcept { std::memcpy(to, from, count); }
 inline void udelay(unsigned us) noexcept { test_clock_us += us; }
-inline void kpi_IOSleep(unsigned ms) noexcept { test_clock_us += ms * 1000u; }
+inline bool interrupts_on = true;
+extern "C" inline bool kpi_ml_set_interrupts_enabled(bool on) { bool was = interrupts_on; interrupts_on = on; return was; }
+inline void kpi_IOSleep(unsigned ms) noexcept {
+    if (!interrupts_on) __builtin_trap();
+    test_clock_us += ms * 1000u; }
 inline void *kpi_IOMallocData(size_t count) noexcept { return std::malloc(count); }
 inline void kpi_IOFreeData(void *bytes, size_t) noexcept { std::free(bytes); }
 inline void kpi_clock_get_uptime(uint64_t *now) noexcept { *now = test_clock_us; }

@@ -1307,7 +1307,7 @@ void prepare_boot_mac() noexcept {
     }
 }
 
-bool register_ethernet() noexcept {
+[[gnu::cold, clang::minsize]] bool register_ethernet() noexcept {
     if (g_drv && g_drv->online) return true;
     if (!rp1::base()) return false;
 

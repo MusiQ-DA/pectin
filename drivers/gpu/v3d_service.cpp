@@ -21,6 +21,8 @@
 #include "display_bcm2712.hpp"
 #include "submission.hpp"
 #include "service_class.hpp"
+#include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
 #include "vc_mailbox.hpp"
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
@@ -669,10 +671,19 @@ bool publish_node(IOService *node, IOService *parent) noexcept {
     return true;
 }
 
+unsigned long sgx_setPowerState(void *, unsigned long state, IOService *) noexcept {
+    if (state) v3d::wake();
+    else if (power::sleeping()) v3d::sleep();
+    return 0;   /* kIOPMAckImplied */
+}
+
 // SPDisplaysReporter looks up an sgx parent by name and reads its child's properties.
 IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
     if (!profilerNode.prepare(kpi_vtable_IOService, kpi::kVtableSlotsIOService,
-                              [](auto *m) { permanent_methods(m, sgx_getMetaClass); })) return resources;
+                              [](auto *m) {
+                                  permanent_methods(m, sgx_getMetaClass);
+                                  set_vslot(m, kpi::kSlotSetPowerState, sgx_setPowerState);
+                              })) return resources;
     auto *sgx = profilerNode.create(kpi_IOService_ctor);
     if (!sgx || !kpi_IOService_init(sgx, nullptr)) return resources;
     kpi_IORegistryEntry_setName(sgx, "sgx", nullptr);
@@ -685,7 +696,11 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
                                        reinterpret_cast<OSObject *>(ph));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(ph));
     }
-    return publish_node(sgx, resources) ? sgx : resources;
+    if (!publish_node(sgx, resources)) return resources;
+    // Not the accelerator: its class comes from Apple, which has a power management of its own.
+    if (power::join(sgx)) suspend::can_resume(suspend::gpu);
+    else klog("[pectin:gpu] not in the power plane: keeps its power in sleep\n");
+    return sgx;
 }
 
 /* QuartzCore offers HDR modes only on a Mac whose scaler processes HDR, which it looks up by this name in a

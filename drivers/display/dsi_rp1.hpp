@@ -14,8 +14,11 @@ namespace pectin::uconsole_display {
  * be physically contiguous, 4 KiB aligned, and at least stride * 1280 bytes. */
 bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept;
 
-/* Stop DMA/panel output and release the panel (best effort). */
-void shutdown() noexcept;
+/* Before the board sleeps: backlight, panel and scanout off. wake() starts them as at boot, as the sleep may
+ * have taken their power, and shows the buffer that present() got last. The backlight stays off. The caller
+ * makes sure that nothing else uses the panel meanwhile, except for the backlight, which then ignores it. */
+void sleep() noexcept;
+bool wake() noexcept;
 
 /* 0..9 brightness level; 0 turns the backlight off. */
 void set_backlight(uint32_t level) noexcept;

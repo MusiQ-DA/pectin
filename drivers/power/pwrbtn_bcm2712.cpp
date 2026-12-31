@@ -13,12 +13,17 @@
 
 #include "pwrbtn_bcm2712.hpp"
 
+#include "brightness_uconsole.hpp"
+#include "gio_pins.hpp"
 #include "platform.hpp"
+#include "suspend_bcm2712.hpp"
 #include "pwrbtn_kpi_slots.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 #include "uconsole.hpp"
 #include "power_plane.hpp"
+#include "header.hpp"
+#include "rp1_msi.hpp"
 
 namespace pectin::pwrbtn {
 namespace {
@@ -45,6 +50,10 @@ bool kpi_pwrbtn_IOHIDEventService_handleStart(void *self, IOService *provider);
 void kpi_pwrbtn_IOHIDEventService_dispatchEvent(void *self, IOHIDEvent *event, uint32_t options);
 IOHIDEvent *kpi_pwrbtn_IOHIDEvent_keyboardEvent(uint64_t timestamp, uint32_t usage_page, uint32_t usage,
                                                 bool value, uint32_t options);
+IOHIDEvent *kpi_pwrbtn_IOHIDEvent_countedKeyboardEvent(uint64_t timestamp, uint32_t usage_page, uint32_t usage,
+                                                       bool value, uint8_t press_count, bool long_press,
+                                                       uint8_t click_speed, uint32_t options);
+void kpi_pwrbtn_IOHIDEvent_setPhase(IOHIDEvent *event, uint16_t phase);
 int64_t kpi_pwrbtn_IOHIDEvent_getIntegerValue(IOHIDEvent *event, uint32_t field, uint32_t options);
 IOWorkLoop *kpi_pwrbtn_IOWorkLoop_workLoop();
 uint64_t kpi_mach_absolute_time();
@@ -65,6 +74,7 @@ struct State {
     IOService *irq_nub;
     Debouncer deb;
     WakePress wake;
+    ShortPress tap;
     PressStats stats;
     CustomMetaClass meta;
     uint64_t *vptr;
@@ -75,7 +85,10 @@ struct State {
     bool irq_enabled;
     bool axp;
     bool axp_pressed;
-    bool woken; /* set by the interrupt handler, taken by the timer */
+    bool woken;  /* set by the interrupt handler, taken by the timer */
+    bool silent; /* uConsole: the interrupt is off until the timer has cleared the AXP228's event */
+    bool wakes;
+    unsigned intid;
 };
 State g;
 
@@ -119,6 +132,40 @@ uint64_t us_to_abs(uint64_t us) noexcept {
     return abs;
 }
 
+void send(IOHIDEvent *ev) noexcept {
+    if (ev) {
+        kpi_pwrbtn_IOHIDEventService_dispatchEvent(g.svc, ev, 0u);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(ev));
+    } else {
+        klog("[pectin:power] IOHIDEvent::keyboardEvent returned NULL\n");
+    }
+}
+
+void send_power(bool down, uint64_t at_us) noexcept {
+    const HidKeyEvent k = power_key_event(down);
+    send(kpi_pwrbtn_IOHIDEvent_keyboardEvent(us_to_abs(at_us), k.page, k.usage, k.down, 0u));
+}
+
+/* One press of the key with Touch ID, as macOS counts it: loginwindow locks the screen, shows the lock
+ * screen and turns the display off. */
+void send_lock(bool down, uint64_t at_us) noexcept {
+    IOHIDEvent *ev = kpi_pwrbtn_IOHIDEvent_countedKeyboardEvent(us_to_abs(at_us), kHidPageConsumer, kHidUsageMenu,
+                                                                down, 1u, false, 0u, 0u);
+    if (ev) kpi_pwrbtn_IOHIDEvent_setPhase(ev, down ? kHidPhaseBegan : kHidPhaseEnded);
+    send(ev);
+}
+
+/* uConsole */
+void tell(ShortPress::Tell what, uint64_t now_us) noexcept {
+    using Tell = ShortPress::Tell;
+    if (what == Tell::nothing || g.mode != Mode::On) return;
+    for (uint32_t down = 2u; down--;) {
+        if (what == (down ? Tell::up : Tell::down)) continue;
+        if (what == Tell::lock) send_lock(down, now_us);
+        else send_power(down, now_us);
+    }
+}
+
 void report(Edge e, uint64_t edge_us) noexcept {
     g.stats.on_edge(e, edge_us);
     const bool down = (e == Edge::Press);
@@ -126,23 +173,13 @@ void report(Edge e, uint64_t edge_us) noexcept {
     kpi_IORegistryEntry_setPropU64(g.svc, "PressCount", g.stats.presses, 32u);
     if (!down) kpi_IORegistryEntry_setPropU64(g.svc, "LastHoldMs", g.stats.last_hold_ms, 64u);
 
-    if (g.mode == Mode::On) {
-        const HidKeyEvent k = power_key_event(down);
-        IOHIDEvent *ev = kpi_pwrbtn_IOHIDEvent_keyboardEvent(us_to_abs(edge_us), k.page, k.usage, k.down, 0u);
-        if (ev) {
-            kpi_pwrbtn_IOHIDEventService_dispatchEvent(g.svc, ev, 0u);
-            kpi_OSObject_release(reinterpret_cast<const OSObject *>(ev));
-        } else {
-            klog("[pectin:power] IOHIDEvent::keyboardEvent returned NULL (%s not reported)\n",
-                 down ? "press" : "release");
-        }
-    }
+    if (g.mode == Mode::On && !g.axp) send_power(down, edge_us);
     if (down) {
         klog("[pectin:power] power button DOWN (#%u)%s\n", g.stats.presses,
-             g.mode == Mode::On ? " -> HID Consumer/Power down" : " (observe only)");
+             g.mode == Mode::On ? "" : " (observe only)");
     } else {
         klog("[pectin:power] power button UP after %llu ms%s\n", g.stats.last_hold_ms,
-             g.mode == Mode::On ? " -> HID Consumer/Power up" : " (observe only)");
+             g.mode == Mode::On ? "" : " (observe only)");
     }
 }
 
@@ -154,11 +191,12 @@ constexpr unsigned kGioIntId = 276u; /* BCM2712 gio L2 intc GIC SPI 244 */
 constexpr uint64_t kRouteToAllCpus = 0x77770008ULL;
 constexpr uint64_t kEndsSleep = 0x77770009ULL;
 constexpr uint64_t kTakeWake = 0x7777000aULL; /* 1 if it ended the last sleep, once */
+constexpr uint64_t kEndsNextSleep = 0x7777000bULL;
 
-int64_t el2_call(uint64_t id) noexcept {
+int64_t el2_call(uint64_t id, bool on = true) noexcept {
     register uint64_t x0 __asm__("x0") = id;
-    register uint64_t x1 __asm__("x1") = kGioIntId;
-    register uint64_t x2 __asm__("x2") = 1u;
+    register uint64_t x1 __asm__("x1") = g.intid;
+    register uint64_t x2 __asm__("x2") = on;
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2) : "memory");
     return static_cast<int64_t>(x0);
 }
@@ -173,6 +211,7 @@ void pwr_irq_handler(OSObject *, void *, IOService *, int) noexcept {
 }
 
 void setup_pwr_irq() noexcept {
+    g.intid = kGioIntId;
     if (!g.l2.map(kGioL2Base, 0x10u)) return;
     IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/gio-intc");
     if (!entry) return;
@@ -187,18 +226,62 @@ void setup_pwr_irq() noexcept {
         (void)kpi_IOService_unregisterInterrupt(g.irq_nub, 0);
         return;
     }
-    const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
-                                       g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
-    const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
-    g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
+    {
+        GioPins held;
+        const EdgeSelect sel = both_edges({g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEi)),
+                                           g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegEc))});
+        const uint32_t mk = g.gio.rd32(gio_reg(kPwrGpioBank, kGioRegMask)) | kPwrGpioBit;
+        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegStat), kPwrGpioBit);
+        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEi), sel.ei);
+        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegEc), sel.ec);
+        g.gio.wr32(gio_reg(kPwrGpioBank, kGioRegMask), mk);
+    }
     g.l2.wr32(kGioL2MaskClear, 1u);
     g.irq_enabled = true;
-    const bool wakes = el2_call(kEndsSleep) == 0;
+    g.wakes = el2_call(kEndsSleep) == 0;
     klog("[pectin:power] PWR_GPIO edge interrupt enabled (GIC INTID=%u)%s\n", kGioIntId,
-         wakes ? ", ends sleep" : "");
+         g.wakes ? ", ends sleep" : "");
+}
+
+/* The AXP228 holds its line low until its event is cleared over I2C, which has to wait for the timer.
+ * If the board falls asleep before that, the silent line could not wake it, so that sleep ends at once. */
+void axp_irq_handler() noexcept {
+    __atomic_store_n(&g.silent, true, __ATOMIC_RELEASE);
+    (void)el2_call(kEndsNextSleep);
+    if (el2_call(kTakeWake) == 1) __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
+    (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
+}
+
+/* After read_pek(). An event that came since keeps the line low, and the next tick takes it. */
+void listen_again() noexcept {
+    if (!__atomic_load_n(&g.silent, __ATOMIC_ACQUIRE) || uconsole::irq_line_low()) return;
+    __atomic_store_n(&g.silent, false, __ATOMIC_RELEASE);
+    (void)el2_call(kEndsNextSleep, false);
+    header::listen_to_board();
+}
+
+IOReturn system_power(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    if (power::event(type, argument) != power::Event::wakes) return kIOReturnSuccess;
+    power::Doing step(power::axp228);
+    uconsole::wake();
+    power::note(0x20u);
+    if (power::lost_power()) klog("[pectin:suspend] the board was without power\n");
+    if (g.irq_enabled) header::watch_board_again();
+    if (suspend::timed()) {     /* no key ended it */
+        __atomic_store_n(&g.woken, true, __ATOMIC_RELEASE);
+        (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1u);
+    }
+    return kIOReturnSuccess;
+}
+
+/* RP1 reports all pins of the header's bank with one interrupt, so a pin that an app watches
+ * ends a sleep too. */
+void setup_axp_irq() noexcept {
+    g.intid = rp1::msi::intid(0u);
+    g.irq_enabled = header::watch_board(uconsole::kIrqPin, axp_irq_handler);
+    g.wakes = g.irq_enabled && el2_call(kEndsSleep) == 0;
+    klog("[pectin:power] AXP228 interrupt %s%s\n", g.irq_enabled ? "enabled" : "unavailable, polling",
+         g.wakes ? ", ends sleep" : "");
 }
 
 /* Runs on the service's own work loop, like AppleVirtualPlatformButtons' event sources. */
@@ -209,6 +292,7 @@ void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
         if (uconsole::read_pek(press, release)) {
             if (press) g.axp_pressed = true;
             if (release) g.axp_pressed = false;
+            listen_again();
         }
         pressed = g.axp_pressed;
     } else {
@@ -224,13 +308,15 @@ void poll_tick(OSObject *, IOTimerEventSource *timer) noexcept {
         klog("[pectin:power] PWR_GPIO idle high: armed\n");
     }
     if (e != Edge::None) report(e, edge_us);
+    if (g.axp) tell(g.tap.step(e, pressed, woken || g.wake.waiting || brightness::blanked(), now_usec()), now_usec());
     if (g.wake.missed(woken, pressed, e)) {
         klog("[pectin:power] a short press ended the sleep\n");
         const uint64_t now = now_usec();
         report(Edge::Press, now);
         report(Edge::Release, now);
+        if (g.axp) tell(ShortPress::Tell::display_on, now);
     }
-    if (!g.irq_enabled || !g.deb.settled()) {
+    if (!g.irq_enabled || !g.deb.settled() || g.tap.busy() || __atomic_load_n(&g.silent, __ATOMIC_ACQUIRE)) {
         (void)kpi_IOTimerEventSource_setTimeoutMS(timer, g.poll_ms);
     }
 }
@@ -360,6 +446,7 @@ bool start() noexcept {
     kpi_IORegistryEntry_setPropBool(svc, "Armed", false);
     kpi_IORegistryEntry_setPropBool(svc, "ButtonDown", false);
     kpi_IORegistryEntry_setPropU64(svc, "PressCount", 0u, 32u);
+    suspend::publish(svc);
 
     /* IOHIDEventService::start runs handleStart, takes getWorkLoop(), publishes the HID properties
      * and registers the service (kIOServiceAsynchronous) itself. */
@@ -368,12 +455,21 @@ bool start() noexcept {
         return false;
     }
     g.started = true;
-    if (!g.axp) setup_pwr_irq();
-    else if (!power::join(svc)) klog("[pectin:power] uConsole not in power plane; AXP power-off hook inactive\n");
+    if (g.axp) {
+        if (!power::join(svc)) klog("[pectin:power] uConsole not in power plane; AXP power-off hook inactive\n");
+        setup_axp_irq();
+        if (!kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr))
+            klog("[pectin:power] AXP228 bus: no notice of sleep\n");
+    } else {
+        setup_pwr_irq();
+    }
+    kpi_IORegistryEntry_setPropBool(svc, "EndsSleep", g.wakes);
     (void)kpi_IOTimerEventSource_setTimeoutMS(g.timer, g.poll_ms);
     klog("[pectin:power] %s published (IOHIDEventService, usage page 0x%x/0x%x, key 0x%x/0x%x)\n", kClassName,
          kHidPageConsumer, kHidUsageConsumerControl, kHidPageConsumer, kHidUsagePower);
     return true;
 }
+
+bool ends_sleep() noexcept { return g.wakes; }
 
 }  // namespace pectin::pwrbtn

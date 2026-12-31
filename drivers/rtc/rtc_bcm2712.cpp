@@ -5,6 +5,8 @@
 #include "boot_device.hpp"
 #include "nvstore_ean.hpp"
 #include "power_plane.hpp"
+#include "suspend_bcm2712.hpp"
+#include "watchdog.hpp"
 
 namespace pectin::rtc {
 namespace {
@@ -226,7 +228,11 @@ bool park(const Parked &parked) noexcept {
 
 // Sets the alarm only when the board turns off.
 // Drives still work here: IOKit stops them after these notifications.
-IOReturn power_changed(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+IOReturn power_changed(void *, void *, uint32_t type, IOService *, void *argument, unsigned long) noexcept {
+    const auto event = power::event(type, argument);
+    power::note_sleep(event);
+    if (event == power::Event::falls_asleep) suspend::prepare();
+    if (event == power::Event::wakes) watchdog::wake();
     if (type != power::will_power_off) return kIOReturnSuccess;
     platform::ScopedIoLock guard(write_lock);
     if (!power_on) return kIOReturnSuccess;

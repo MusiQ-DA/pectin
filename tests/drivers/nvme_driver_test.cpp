@@ -6,6 +6,12 @@
 namespace pectin { void cache_sync(void *address, size_t bytes) noexcept; }
 #define cpu_cache_clean_inv ::pectin::cache_sync
 #include "../../drivers/storage/nvme/nvme_bcm2712.cpp"
+
+static bool told_able = false;   // the last word to the suspend code
+void pectin::suspend::can_resume(Part part, bool can) noexcept {
+    if (part != nvme) __builtin_trap();
+    told_able = can;
+}
 #undef cpu_cache_clean_inv
 
 #include <atomic>
@@ -41,6 +47,7 @@ namespace pectin {
 struct IOLock { std::mutex mutex; };
 struct IOSimpleLock { std::mutex mutex; };
 }
+uint32_t bootdev::pcie1_link_speed() noexcept { return 2; }
 struct Sleeper { void *event; uint64_t deadline; bool awake; };
 static std::mutex sched;
 static std::condition_variable woken;
@@ -52,6 +59,7 @@ static thread_local int spinning, locked;
 extern "C" {
 void pectin_darwin_iolog_tramp(const char *fmt, const uint64_t *, size_t) { if (getenv("LOG")) fputs(fmt, stderr); }
 void kpi_IODelay(unsigned us) { real_sleep(us * 1000ull); }
+void kpi_IOSleep(unsigned ms) { CHECK(!spinning && interrupts); real_sleep(ms * 1000000ull); }
 void kpi_clock_get_uptime(uint64_t *t) { *t = uptime(); }
 void kpi_absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 void kpi_nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
@@ -254,9 +262,16 @@ struct Drive {
     std::atomic<bool> stubborn{false};       // ignores CC.EN
     std::atomic<bool> silent{false};         // finishes commands but loses the interrupt
     std::atomic<bool> quit{false};
+    std::atomic<bool> lazy{false};           // never finishes a shutdown
+    std::atomic<bool> gone{false};           // no link any more
+    std::atomic<char> serial{'A'};
+    std::atomic<int> late_links{0};          // trainings of the link that fail
+    std::atomic<bool> powered{true};
     // What the test looks at.
     std::atomic<unsigned> most{0}, starts{0}, writes{0}, dma_errors{0}, flushed_with_writes{0};
     std::atomic<uint64_t> commands{0};
+    std::atomic<unsigned> links{0}, dirty{0}, unsafe{0};   // dirty: writes since the last flush
+    std::atomic<bool> host_memory{false}, write_cache{true};
     std::thread thread;
 
     volatile uint32_t &reg(unsigned offset) { return *reinterpret_cast<volatile uint32_t *>(bar + offset); }
@@ -311,7 +326,8 @@ struct Drive {
         if (op == 0)
             for (auto &p : pending) flushed_with_writes += (p.c.word[0] & 0xff) == 1;
         if (!status && (op == 1 || op == 2)) transfer(c);
-        if (op == 1) ++writes;
+        if (op == 1) { ++writes; ++dirty; }
+        if (op == 0) dirty = 0;
         answer(1, uint16_t(c.word[0] >> 16), status);
     }
 
@@ -324,6 +340,9 @@ struct Drive {
                 const uint64_t address = c.word[6] | uint64_t(c.word[7]) << 32;
                 if ((c.word[0] & 0xff) == 5) at[1].completion = address;
                 if ((c.word[0] & 0xff) == 1) at[1].submission = address;
+                if ((c.word[0] & 0xff) == 6) identify(reinterpret_cast<uint8_t *>(host(address)), c.word[10] & 1);
+                if ((c.word[0] & 0xff) == 9 && (c.word[10] & 0xff) == 0x0d) host_memory = c.word[11] & 1;
+                if ((c.word[0] & 0xff) == 9 && (c.word[10] & 0xff) == 6) write_cache = c.word[11] & 1;
                 answer(0, uint16_t(c.word[0] >> 16), 0);
                 continue;
             }
@@ -334,8 +353,55 @@ struct Drive {
         }
     }
 
+    void identify(uint8_t *page, bool controller) {
+        memset(page, 0, 4096);
+        if (controller) memset(page + 4, serial, 60);
+        else { memcpy(page, &kBlocks, 8); page[104] = uint8_t(serial); }
+    }
+
+    volatile uint32_t &port(unsigned offset) { return *reinterpret_cast<volatile uint32_t *>(rc + offset); }
+    volatile uint32_t &space(unsigned offset) { return port(platform::kPcieExtCfgData + offset); }
+
+    // What a device shows after a reset: an MSI-X table at the end of BAR0, and the PCI Express capability.
+    void reset_device() {
+        for (unsigned i = 0; i < 0x100; i += 4) space(i) = 0;
+        space(0) = 0x12341344;
+        space(4) = 1u << 20;
+        space(8) = pci::nvme_class << 8;
+        space(0x34) = 0x40;
+        space(0x40) = pci::express | 0x60 << 8;
+        space(0x60) = pci::msix;
+        space(0x64) = 0x2000;
+        host_memory = false;
+        write_cache = true;
+    }
+
+    // The end of PERST# starts the device anew. In between it has no link.
+    void link() {
+        const bool on = port(kPcieMiscPcieCtrl) & 4 && !(port(kPcieHardDebug) >> 27 & 1);
+        if (on == powered) return;
+        if (!on) {
+            unsafe += enabled && (reg(pr::status) >> 2 & 3) != 2;
+            enabled = false;
+            pending.clear();
+            for (unsigned i = 0; i < sizeof bar; i += 4) reg(i) = 0;
+            reset_device();
+            port(platform::kPcieMiscPcieStatus) = kPcieStatusPortMode;
+            powered = false;
+        } else if (gone || late_links) {
+            if (late_links) { --late_links; }
+            port(kPcieMiscPcieCtrl) = port(kPcieMiscPcieCtrl) & ~4u;
+        } else {
+            ++links;
+            powered = true;
+            port(platform::kPcieMiscPcieStatus) = kPcieStatusPortMode | kPcieStatusPhylinkup | kPcieStatusDlActive;
+        }
+    }
+
     void run() {
         while (!quit) {
+            link();
+            if (enabled && !lazy && (reg(pr::config) >> 14 & 3) == 1 && pending.empty()) reg(pr::status) = reg(pr::status) | 2 << 2;
             const bool on = reg(pr::config) & 1;
             if (!on && enabled && !stubborn) {
                 enabled = false;
@@ -387,8 +453,18 @@ static void boot(uint32_t max_transfer) {
     d.irq_lock = new IOSimpleLock;
     d.bar0.map(uint64_t(drive->bar), sizeof drive->bar);
     d.rc.map(uint64_t(drive->rc), sizeof drive->rc);
-    *reinterpret_cast<uint32_t *>(drive->rc + platform::kPcieExtCfgData + 4) = 6;
     d.where = {1, 0};
+    drive->reset_device();
+    drive->port(platform::kPcieMiscPcieStatus) = kPcieStatusPortMode | kPcieStatusPhylinkup | kPcieStatusDlActive;
+    drive->port(kPcieMiscPcieCtrl) = 4;
+    drive->space(pci::bar0) = d.bus_address = kRootMemoryBase;
+    drive->space(pci::command) = 1u << 20 | 6;
+    drive->space(0x48) = 0x2810;   // device control
+    drive->space(0x50) = 0x42;     // link control
+    drive->port(0xb4) = 0x5810;
+    d.messages = {0x60, pci::msix, 0x2000};
+    d.info.vendor_id = 0x1344;
+    d.info.device_id = 0x1234;
     d.db_stride_bytes = 4;
     d.timeout_ms = 1000;
     d.scratch_dma = region(4096);
@@ -408,13 +484,27 @@ static void boot(uint32_t max_transfer) {
     g_nvme_irq = driver;
     drive->thread = std::thread([d = drive] { d->run(); });
     CHECK(enable_controller_and_create_ioq(d));
+    for (const auto what : {pr::Identify::controller, pr::Identify::first_namespace}) {
+        CHECK(admin_command(d, pr::identify(what, platform::phys_to_bcm2712_dma(d.scratch_dma.phys)), 1000000));
+        const nvme::Report page{d.scratch_dma.as<const uint8_t>()};
+        if (what == pr::Identify::controller) smart::snapshot(d.controller_id, page);
+        else smart::snapshot(d.namespace_id, page);
+    }
+    d.hmb.count = 1;
+    d.info.supports_vwc = true;
+    CHECK(enable_host_memory(d, false));
     d.has_threads = true;
     CHECK(kpi_IOCreateThread(watch_drive, driver) && kpi_IOCreateThread(finish_requests, driver));
     set_io_online(d, true);
     d.online = true;
     g_nvme = driver;
 }
-extern "C" uintptr_t kpi_ml_io_map(uint64_t address, uint64_t) { return address; }
+// The reset controller and MIP1 are plain memory here.
+extern "C" uintptr_t kpi_ml_io_map(uint64_t address, uint64_t bytes) {
+    alignas(16384) static uint8_t board[0x10000];
+    if (address >= platform::kPcie1RcBase && address < 0x1002000000ULL) return uintptr_t(board) + (bytes > 0x4000 ? 0 : address & 0x3000);
+    return address;
+}
 
 // ---- Programs ----
 struct Io {
@@ -717,6 +807,97 @@ static void closed(bool fatal) {
     CHECK(!(drive->reg(pr::config) & 1) && !driver->io_online && driver->resets <= fatal);
 }
 
+static void set_power(bool on) {
+    power::note_sleep(on ? power::Event::wakes : power::Event::falls_asleep);
+    prov_setPowerState(nullptr, on, nullptr);
+    drive->space(pci::command) = drive->space(pci::command) | 1u << 20;   // read-only in a real device
+    if (on) power::note_sleep(power::Event::awake);
+}
+
+// The drive loses its power in every sleep. Requests of that time wait for it, and it comes back as it was.
+static void sleeps() {
+    driver->write_cache = false;
+    CHECK(!may_lose_power());
+    told_able = false;
+    prov_setPowerState(nullptr, 0, nullptr);   // while it joins the power plane, not a sleep
+    CHECK(!driver->asleep && !may_lose_power() && !told_able);
+    for (unsigned round = 0; round < 6; ++round) {
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> busy;
+        for (unsigned t = 0; t < 6; ++t)
+            busy.emplace_back([&, t] {
+                for (unsigned i = 0; !stop; ++i) {
+                    write_ok(t * 4096 + i % 8 * 256, 256, uint8_t(i));
+                    read_ok(t * 4096 + i % 8 * 256, 256, uint8_t(i));
+                    if (t == 0) CHECK(blk_doSynchronizeCache(nullptr) == kIOReturnSuccess);
+                    if (t == 1) CHECK(blk_doDiscard(nullptr, 40000, 1) == kIOReturnSuccess);
+                    if (t == 2) CHECK(blk_setWriteCacheState(nullptr, false) == kIOReturnSuccess);
+                }
+            });
+        real_sleep(300000000ull);
+        drive->late_links = int(round % 3);
+        set_power(false);
+        CHECK(may_lose_power() && told_able && !drive->dirty && is_online() && !drive->bus_master());
+        const auto commands = drive->commands.load();
+        real_sleep(500000000ull);
+        CHECK(!drive->powered && drive->commands == commands);
+        CHECK(polled::start(nullptr, polled::kFlush, 0, 0, 0, {}) == kIOReturnOffline);
+        set_power(true);
+        CHECK(!may_lose_power() && drive->links == round + 1);
+        stop = true;
+        for (auto &t : busy) t.join();
+        CHECK(drive->space(pci::bar0) == kRootMemoryBase && drive->space(0x48) == 0x2810 && drive->space(0x50) == 0x42);
+        CHECK(drive->port(0xb4) == 0x5810 && drive->space(0x60) >> 31 && drive->reg(0x200c) == 0 && drive->reg(0x2000));
+        CHECK(drive->host_memory && !drive->write_cache);
+    }
+    CHECK(!drive->unsafe && !drive->dma_errors && !driver->resets && !driver->io_errors);
+}
+
+// The drive hangs as macOS falls asleep. It must not lose its power then.
+static void no_sleep() {
+    drive->stalled = true;
+    auto io = start(0, 64, true, 16384, 0, 3);
+    set_power(false);
+    CHECK(!may_lose_power() && !told_able && !driver->asleep && drive->powered);
+    drive->stalled = false;
+    set_power(true);
+    CHECK(wait(*io).status == kIOReturnSuccess);
+    end(std::move(io));
+    read_ok(0, 64, 3);
+
+    // A drive that won't say it is ready for the loss of power starts anew all the same.
+    drive->lazy = true;
+    set_power(false);
+    CHECK(!may_lose_power() && !told_able && driver->asleep);
+    drive->lazy = false;
+    set_power(true);
+    read_ok(0, 64, 3);
+
+    // An address that a new link would not lead to.
+    const auto address = std::exchange(driver->bus_address, 0);
+    set_power(false);
+    CHECK(!may_lose_power() && !driver->asleep);
+    set_power(true);
+    driver->bus_address = address;
+    read_ok(0, 64, 3);
+}
+
+// Another SSD, or none, is there after the sleep. What waited fails and nothing reaches it.
+static void replaced(bool other) {
+    write_ok(0, 64, 1);
+    set_power(false);
+    std::unique_ptr<Io> io;
+    std::thread waits([&] { io = start(0, 64, true, 16384, 0, 2); });
+    if (other) drive->serial = 'B';
+    else drive->gone = true;
+    real_sleep(200000000ull);
+    set_power(true);
+    waits.join();
+    CHECK(wait(*io).status == kIOReturnIOError && !io->bytes && !is_online() && drive->writes == 1);
+    CHECK(blk_doSynchronizeCache(nullptr) != kIOReturnSuccess);
+    end(std::move(io));
+}
+
 int main() {
     for (uint32_t most : {4096u, 131072u, 2097152u}) {
         boot(most);
@@ -739,6 +920,16 @@ int main() {
         boot(131072);
         closed(true);
     }
+    for (uint32_t most : {4096u, 131072u}) {
+        boot(most);
+        sleeps();
+    }
+    boot(131072);
+    no_sleep();
+    boot(131072);
+    replaced(true);
+    boot(131072);
+    replaced(false);
     boot(131072);
     errors();
     boot(131072);
@@ -751,7 +942,7 @@ int main() {
     lost_interrupt();
     drive->quit = true;
     drive->thread.join();
-    puts("PASS NVMe reads, writes, flushes and TRIM against a model drive: many threads, many requests from one thread, errors, hangs, resets, a dead drive, lost interrupts and shutdown");
+    puts("PASS NVMe reads, writes, flushes and TRIM against a model drive: many threads, many requests from one thread, errors, hangs, resets, a dead drive, lost interrupts, shutdown and sleeps without power");
     fflush(stdout);
     _Exit(0);
 }

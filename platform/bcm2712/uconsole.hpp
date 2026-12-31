@@ -79,7 +79,12 @@ inline constexpr const char *kDisableBootArg = "pectin_uconsole";
  * internal GPIOs from the 40-pin header API. Returns true when this is a
  * uConsole; safe to call once during board discovery. */
 bool init() noexcept;
+// The first thing after a sleep, before anyone uses the AXP228.
+void wake() noexcept;
 bool present() noexcept;
+
+// init() is over, so present() is right. It runs on its own thread, and the USB 3 controllers start before.
+bool known() noexcept;
 
 struct BatterySnapshot {
     bool valid = false;
@@ -99,6 +104,8 @@ bool read_battery(BatterySnapshot &out) noexcept;
 
 /* Acknowledge and decode the AXP228 PEK edge latches. */
 bool read_pek(bool &press, bool &release) noexcept;
+/* An event of the AXP228 is still to be taken. */
+bool irq_line_low() noexcept;
 
 /* Request power-off via AXP228 OFF_CTRL bit 7 (preserves other bits). */
 bool power_off() noexcept;

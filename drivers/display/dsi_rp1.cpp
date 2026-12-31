@@ -392,20 +392,8 @@ bool setupOutputPins() noexcept {
 
 }  // namespace
 
-bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
-    if (g.ready) return true;
-    if (g.initialized) return false;
-    g.initialized = true;
-    if (!fb_phys || stride_bytes < panel_cwu50::kWidth * 4u) {
-        klog("[pectin:uconsole] invalid framebuffer for DSI\n");
-        return false;
-    }
-    if (!mapBlocks()) {
-        klog("[pectin:uconsole] RP1 DSI/GPIO blocks unavailable\n");
-        return false;
-    }
-    g.fb_phys = fb_phys;
-    g.stride = stride_bytes;
+/* From the clocks to a lit panel. Needs nothing of what the blocks and the panel held before. */
+static bool bringUp() noexcept {
     setupOutputPins();
     configureClocks();
     if (!hostInit()) {
@@ -425,7 +413,25 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     g.host.wr32(dsi::kDsiVidModeCfg, vid_mode);
     g.host.wr32(dsi::kDsiCmdModeCfg, 0u);
     g.host.wr32(dsi::kDsiModeCfg, 0u);
-    dmaStart(fb_phys, stride_bytes);
+    dmaStart(g.fb_phys, g.stride);
+    return true;
+}
+
+bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
+    if (g.ready) return true;
+    if (g.initialized) return false;
+    g.initialized = true;
+    if (!fb_phys || stride_bytes < panel_cwu50::kWidth * 4u) {
+        klog("[pectin:uconsole] invalid framebuffer for DSI\n");
+        return false;
+    }
+    if (!mapBlocks()) {
+        klog("[pectin:uconsole] RP1 DSI/GPIO blocks unavailable\n");
+        return false;
+    }
+    g.fb_phys = fb_phys;
+    g.stride = stride_bytes;
+    if (!bringUp()) return false;
     applyBacklight(uconsole::kBacklightMaxLevel);
     g.ready = true;
     klog("[pectin:uconsole] DSI panel online: %ux%u stride=%u fb=0x%llx, backlight=%u\n",
@@ -434,30 +440,39 @@ bool init(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
     return true;
 }
 
-void shutdown() noexcept {
-    if (!g.initialized) return;
-    if (g.ready) {
-        applyBacklight(0u);
-        g.host.wr32(dsi::kDsiModeCfg, 1u);
-        g.host.wr32(dsi::kDsiLpclkCtrl, 2u);
-        g.host.wr32(dsi::kDsiPwrUp, 0u);
-        g.host.wr32(dsi::kDsiPhyRstz, 0u);
-        g.dma.wr32(dsi::kDmaControl, 0u);
-        g.ready = false;
-    }
+void sleep() noexcept {
+    if (!g.ready) return;
+    g.ready = false;
+    applyBacklight(0u);
+    g.host.wr32(dsi::kDsiModeCfg, 1u);
+    g.dma.wr32(dsi::kDmaControl, 0u);
+    setLpCommands(true);
+    (void)dcsWrite(dsi::kDcsDisplayOff, 0u, false);
+    (void)dcsWrite(dsi::kDcsEnterSleep, 0u, false);
+    delayMs(panel_cwu50::kSlpOutWaitMs);
+    g.host.wr32(dsi::kDsiLpclkCtrl, 0u);
+    g.host.wr32(dsi::kDsiPwrUp, 0u);
+    g.host.wr32(dsi::kDsiPhyRstz, 0u);
+    platform::dsb_sy();
+}
+
+bool wake() noexcept {
+    if (g.ready || !g.initialized || !g.stride) return g.ready;
+    for (uint32_t attempt = 0u; attempt < 3u && !g.ready; ++attempt) g.ready = bringUp();
+    return g.ready;
 }
 
 void set_backlight(uint32_t level) noexcept {
-    if (!g.initialized) return;
+    if (!g.ready) return;
     applyBacklight(level);
 }
 
 uint32_t backlight_level() noexcept { return g.backlight_level; }
 
 bool present(uint64_t fb_phys, uint32_t stride_bytes) noexcept {
-    if (!g.ready) return false;
     g.fb_phys = fb_phys;
     g.stride = stride_bytes;
+    if (!g.ready) return false;
     const uint64_t addr = platform::phys_to_rp1_dma(fb_phys);
     g.dma.wr32(dsi::kDmaStride, stride_bytes);
     g.dma.wr32(dsi::kDmaAddrHigh, static_cast<uint32_t>(addr >> 32));

@@ -275,12 +275,30 @@ keyboard events, statistics) plus two input backends:
   debouncer. Do not do I²C in the ISR.
 - Keep the hardware PEK long-press shutdown behavior (AXP itself cuts power on
   a long hold) intact; do not rewrite `0x36` unless a documented need arises.
-- The HID event semantics and debounce timing stay identical to the Pi 5 path so
-  macOS loginwindow applies the same power-key policy.
+- **A short press locks the screen, or turns the display on again.** It never puts the uConsole to sleep: the key is easily
+  pressed by accident. It also ends a sleep. Sleep starts from the Apple menu or when the uConsole is idle, as set in
+  System Settings. A press of about 2.5 seconds shows the shutdown dialog.
+  - loginwindow ignores a press of the power key under 0.35 seconds, sleeps after one under 1.5 and shows the dialog
+    after a longer one. So the driver tells macOS of the power key only after one second. A shorter press is sent as
+    one of the key with Touch ID: Consumer/Menu, counted once. macOS then locks, shows the lock screen and turns the
+    display off five seconds after it appeared. On 31 December 2026 that was 8 to 12 seconds after the press.
+  - *Alternative:* Control-Shift-Power, Apple's shortcut that turns the displays off. It was used before. The display
+    goes off at once, but macOS locks only afterwards. On again, it showed the desktop or a lock screen that closed.
+  - macOS turns the display off before it draws the lock screen, so the last picture is still the desktop. When the
+    display is on again, the backlight therefore waits for the next picture, for half a second at most.
+  - *Alternative:* `PowerButtonSleepsSystem` of loginwindow turns off the sleep, but a short press then does nothing.
+  - *Tradeoff:* the dialog takes a second longer than on a Mac. At the login window, where there is no dialog, a long
+    press still starts a sleep. The button of a Pi 5 keeps the behavior of a Mac.
 
 ### Battery telemetry and the macOS battery menu
 
-Status: implemented and host-tested, not yet tested on a uConsole.
+Status: the menu shows the charge state on a uConsole. The percentage can be wrong: it is the AXP228's own estimate.
+On 29 December 2026 it stayed at 100 through 244 mAh of measured use, while the voltage fell from 4068 to 3908 mV.
+Voltage and current were not compared with an external meter.
+On 31 December the gauge's design capacity (`0xe0`, `0xe1`) read zero and its charge counter (`0xe2`, `0xe3`) stood still
+at 1.8 A. So the percentage comes from the voltage alone.
+A test build set the capacity of 6000 mAh. The counter then agreed with the measured current within 3 % over a minute of
+charging. Pectin doesn't set it yet, because the cells differ from one uConsole to another.
 
 `drivers/power/battery_uconsole.cpp` publishes `PectinBatteryProvider`, a
 subclass of Apple's `AppleCallbackPowerSourceProvider`. Apple's own
@@ -316,9 +334,9 @@ method to implement.
 | `Voltage` | battery ADC, mV |
 | `Amperage` | charge ADC (positive) or discharge ADC (negative), mA |
 
-Cycle count, temperature, health, design capacity and time remaining are not
-sent, because the AXP228 does not report them. macOS may show its own estimate
-of the time remaining.
+Cycle count, temperature, health and design capacity are not sent, because the AXP228 does not report them.
+`TimeRemaining` is sent as unknown (`0xffff`). macOS does not work the time out by itself and shows 0:00 if the key
+is missing.
 
 - A present battery with an invalid fuel gauge reading produces no update.
   Sending 0 % could make macOS shut down.
@@ -352,11 +370,144 @@ the Pi firmware; on the uConsole, the AXP228 must be told to cut power
 
 ### Sleep
 
-Pectin lets a Pi sleep and wakes it from USB, the network or the power button. On the uConsole none of the parts
-within reach can do that: the keyboard is on the DWC2 controller, which is off during sleep, and the power key is an
-event in the AXP228, which needs the bit-banged bus. A sleeping uConsole would look dead. So
-[dwc2_host.cpp](../drivers/usb/dwc2_host.cpp) holds a power assertion: the display goes off as usual, the board stays
-on. The cost is battery life with the display off. Remove the assertion once the AXP228's interrupt line can end a sleep.
+A sleeping uConsole suspends to RAM: only the memory keeps its power, and the power key wakes it. That takes about 1 W
+and lasts about 21 hours on a full charge. If the bootloader's settings or a device don't allow it, the uConsole uses
+the shallow [sleep](runtime.md#sleep) of every Pi instead. The display and the cores stop, everything else keeps its
+power, and the power key wakes it too.
+
+On 31 December 2026 a uConsole with a user logged in came back from sleeps of 6, 15 and 51 minutes with the power key.
+After the longest one the desktop was slow, because the video decoder had stopped earlier: a clip that began at 72 to
+75 °C, as the chip cooled down, disabled it until the next start. The driver now declines such a clip and tries again
+with the next. Later that day an unsaved document and a mounted USB drive (exFAT) came through a sleep of 9 minutes.
+macOS started from NVMe is not tested yet.
+
+#### Suspend to RAM
+
+macOS asks the [EL2 code](../kernel/shim/el2.c) for `SYSTEM_SUSPEND`. EL2 turns the other cores off, saves the state
+below and passes the request to Trusted Firmware-A, whose [patch](../third_party/tf-a/suspend.patch) hands it to the
+bootloader. The bootloader has to report `suspend-to-ram` in the device tree.
+
+- **EL2 brings the shared hardware back.** [board.h](../kernel/shim/board.h) reads the registers of the PCIe link to
+  RP1, its interrupt messages, the pin functions, the mailbox interrupt and the display's and decoder's address
+  translation before the suspend, and restores them before macOS runs again. Doing this in the kernel drivers would
+  depend on their wake order: an access to RP1 before its link is up stalls the core. The price is a list of registers
+  that must follow the drivers. It covers the D0 chip only. Every register on it has to exist: a missing one leaves an
+  SError pending, and the firmware then stops instead of cutting the power.
+- **Drivers bring back their own devices.** macOS calls `setPowerState` of each when it turns it off before a sleep and
+  on after it. The SD card, the built-in panel, the GPU, the keyboard's USB controller and the AXP228 bus start anew in
+  every sleep, also a shallow one: one path to maintain, tested without cutting the power, and the first three draw no
+  current meanwhile. The NVMe drive does too. Wi-Fi and Bluetooth restart only if they lost their power. Every part has
+  to declare that it can resume (`can_resume()` in [suspend_bcm2712.hpp](../drivers/power/suspend_bcm2712.hpp)), or the
+  sleep is shallow. On 30 December 2026 macOS continued after four suspends of about 30 seconds in a row, with a USB
+  drive attached but not mounted, and all parts came back.
+  - *SD card.* Requests that arrive during the sleep wait. The card's cache is saved before its power goes. If that
+    can't be confirmed, the card stays on. Another card in the slot afterwards leaves the disk offline. The controller
+    forgets the setting that reports a card as present, so the driver writes it again after a loss of power.
+  - *NVMe.* New requests wait while the driver finishes the others, flushes the drive and tells it to shut down. If the
+    data can't be saved, the drive stays on. Afterwards the driver checks that it is the same drive before it sends
+    the waiting requests. On 30 December 2026 four shallow sleeps worked, one during a read of 60 GB, and the drive
+    was back after 0.16 seconds. Writes during a sleep and macOS started from NVMe are not tested.
+  - *Panel.* The composing thread stops, then the panel goes to sleep and the DSI link off. Waking runs the
+    initialization of a start again and shows the last picture.
+  - *GPU.* Its page table is in memory and stays. Jobs that arrive during the sleep wait. The order is that of Linux:
+    end its traffic to memory, cut the power, stop the clock, then hold the GPU in reset. Without the reset, the first
+    access after the power returned stalled the bus, and the watchdog restarted the board.
+  - *USB.* The keyboard, the trackball and the USB-A port are on one hub, and without power every device behind it
+    forgets its address and settings. [restore.hpp](../drivers/usb/restore.hpp) remembers what macOS had set and
+    repeats it before macOS looks, so a mounted drive stays mounted. It first checks that the device is the same, by
+    its descriptors and serial number. A device that is missing, different or of a class other than hub, HID, storage
+    or audio looks unplugged, and macOS finds it again. A key held down during the sleep is released.
+    - *Alternative:* telling macOS that everything was unplugged is simpler, but loses mounted drives.
+    - *Drives without a serial number* can't be told from another of the same model. While one is attached, the sleep
+      leaves the power on.
+    - *Tradeoff:* a drive that was changed in another computer during the sleep passes the check, and macOS would then
+      write to it with outdated information. Linux has the same limit (`persist.rst`).
+    - On 30 December 2026 the hub, the keyboard and a USB drive were back after 0.52 seconds, in all four suspends. A
+      mounted drive is not tested.
+  - *Audio.* Its clock, DMA controller and output block are set up again. Sound that was playing stops.
+  - *AXP228 bus.* Only RP1's pins are set up again. The AXP228 keeps its own settings.
+- **Waking.** The AXP228 interrupt goes to RP1, which has no power then. So the clock wakes the board every five
+  seconds, and EL2 starts only the PCIe link to read the interrupt's pin, which the AXP228 holds low until the event is
+  cleared. Without a press it suspends again. The key can take five seconds to act, and 15
+  after the first five minutes: each look powers the board for one to two seconds. The press isn't lost meanwhile. On
+  30 December 2026 one press each ended a suspend of 7.5 minutes, about five seconds later, and two of 2 and 3 hours.
+  On 31 December macOS fell asleep by itself on battery, five seconds after the display went off, and a press woke it.
+- **The login screen stays awake for an hour.** On battery macOS sleeps there too, about three minutes after a start.
+  The network is then gone and the screen takes seconds to come on, so the uConsole looks as if it hung.
+  [login-awake](../tools/uconsole/login-awake/) adds a launch agent for the login screen only: `caffeinate`, for one
+  hour. The display still goes off. The agent ends with the login, and the settings of System Settings apply.
+  - *Alternative:* a power assertion of a driver would need no installation, but the kernel only learns indirectly who is
+    logged in.
+  - *Tradeoff:* an hour at the login screen uses 6 to 8 Wh of the battery instead of about 1. A MacBook sleeps here.
+    The limit keeps a forgotten uConsole from running empty.
+- **The drivers follow the change of the system's capabilities.** macOS also wakes and sleeps again with the screen
+  off, and then doesn't send the usual messages for sleep and power on. `kIOMessageSystemCapabilityChange` comes
+  every time.
+- **The watchdog's interrupt is scheduled again.** Its timer loses the next deadline with the power. Without a new one,
+  nothing feeds the watchdog, and the board restarted within 30 seconds of waking.
+- **A stuck driver restarts the board.** The watchdog's interrupt counts while macOS falls asleep or wakes up. After 60
+  seconds it ends macOS with a panic that names the drivers at work. macOS has such a timer too, but it did not act.
+- **A failure restarts the board.** EL2 starts the watchdog before it saves anything and leaves it running. On the CM5
+  the countdown stands still while the power is off and is back at 16 seconds when the cores run again (bootloader of
+  2 December 2026). If a step fails, EL2 restarts the board itself. If the bootloader never comes back from the
+  suspend, only removing the batteries helps.
+- **RP1 is off before the request.** Its USB, display and audio blocks access the memory on their own. EL2 ends that and
+  resets RP1 through its PCIe link. If the firmware then refuses, EL2 restarts the board.
+- **Interrupts are off before the request.** The bootloader waits until every core has powered down, and a pending
+  interrupt keeps a core awake. EL2 disables them all and restores them afterwards.
+- **`SDRAM_BANKLOW=3` excludes suspend to RAM.** With this bootloader setting for [faster memory](memory.md), a uConsole
+  never came back from four suspends on 30 December 2026. Only removing the power helped. Without the line, the same
+  version that had just failed came back. The bootloader of 2 December 2026 probably sets the memory up differently when
+  it resumes, so its contents are out of place. The setting has to go for suspend to RAM, and the memory is slower then.
+  With any value but the default, 1, or if the settings can't be read, sleep stays shallow. Other values are not tested.
+- **The other cores come on between two suspends.** The firmware restarts them after each, and it only cuts the power once
+  all cores are down. EL2 turns them on and off again, as Linux does. Whether the firmware part alone would do is not
+  tested.
+- **Record.** EL2 notes each stage [in memory](../platform/bcm2712/suspend_trace.h) that a restart by the watchdog
+  is expected to keep. The next start logs it as `[pectin:suspend] last ...` and removes it. It is lost without power.
+  The power button's registry entry shows the record too (`LastSuspend`, `LastSuspendStage`, `LastSuspendDetail`), and
+  whether the bootloader supports it all (`SuspendToRAM`): the kernel's log has lost its first messages by the time anyone
+  can read it.
+
+**Tests without the power key.** A test build with the boot argument `pectin_s2ram=4` (`--extra-args` of
+[pack.py](../kernel/pack.py)) ends every sleep by itself after about 30 seconds, so a script can repeat it. It falls back
+to a shallow sleep as long as a part can't resume. `pectin_s2ram=2` always uses the shallow one. The drivers note each
+step, and `LastSuspendDetail` holds the last one if the board hung (`note()` in
+[power_plane.hpp](../platform/bcm2712/power_plane.hpp)).
+
+#### Shallow sleep
+
+- **Power key.** The AXP228 pulls GPIO2 low until its event is cleared over the bit-banged bus, which an interrupt
+  handler cannot wait for. So the [handler](../drivers/power/pwrbtn_bcm2712.cpp) silences the pin and starts the
+  button's timer, which clears the event and listens again. A sleep that begins in between ends at once, because the
+  silent pin could not wake it. The interrupt also replaces reading the pin 50 times a second.
+- **Other AXP228 events are off.** Nothing would clear them, and the line would stay low.
+- **Shared interrupt.** RP1 reports all pins of the 40-pin header with one interrupt. A pin that an app watches for
+  edges therefore ends a sleep too.
+- **Keyboard and trackball.** They stay powered but don't wake the uConsole. The driver has to ask them for each
+  report, and it doesn't run during sleep.
+- **Fallback.** If the interrupt is not available, the button is polled and [dwc2_host.cpp](../drivers/usb/dwc2_host.cpp)
+  holds a power assertion: the display goes off as usual, the board stays on. Otherwise only a long press, which cuts
+  the power, would end the sleep.
+
+**Power in a shallow sleep.** It saves little. On 29 December 2026 the battery's voltage fell at roughly half the rate of
+an awake uConsole in 23 minutes, and the chip was at 67 °C right after waking, no cooler than before. The SD card and
+the panel kept their power then. How much turning them off saves is not measured. An empty battery cuts the power without
+a shutdown, in either sleep.
+
+**Power in suspend to RAM.** About 1 W, against 6 to 8 W awake. On 31 December 2026 the AXP228's charge counter was read
+before and after one sleep of 15 to 16 minutes each, with test builds that set its capacity:
+
+| Looks at the power key | Power |
+| --- | --- |
+| Every 6 seconds, after five minutes every 16, with a USB drive | 1.0 W |
+| The same without the USB drive | 1.0 W |
+| One after 5 seconds, then none | 0.9 W |
+| None | 1.8 W |
+
+So the looks take about 0.1 W, and the first one saves more than all of them take. Something that macOS leaves on stays on
+until the bootloader has run once. What that is and what takes the remaining 0.9 W is not known. The mobile data module
+was off. A full charge of 6000 mAh lasts about 21 hours at 1 W, which is calculated, not tested.
 
 ### Shared Pectin services that stay off
 
@@ -538,6 +689,11 @@ If compositions fail later, the panel keeps the last good frame. After three
 failures in a row the driver waits a second before each new attempt, and
 WindowServer keeps running meanwhile. The driver does not switch to the portrait
 shape while macOS runs, so a permanent failure looks like a frozen picture.
+
+**A busy memory makes a composition slow, not wrong.** On 31 December 2026 a frame took 4.4 ms on a quiet uConsole,
+up to 66 ms during a start and up to 230 ms while four cores copied memory. The core clock made no difference. The
+driver used to give up after 30 ms, so after a login the picture could stand still for seconds. Now it gives up only
+when the MOP has not advanced for 300 ms, or after a second. Under the same load no composition failed.
 
 **Clocks.** Without a monitor, the firmware may leave the HVS at an idle clock.
 The driver sets the display clock to its maximum through the mailbox, as the
@@ -841,6 +997,10 @@ Limits and tradeoffs:
 - Interrupt endpoints are polled at most every 4 ms although the keyboard asks
   for 1 ms. It has three such endpoints, and the start-of-frame interrupts that
   split transactions need would otherwise run at about 8,000 a second.
+- The hub holds an answer of the keyboard for one microframe (125 us) only. The driver used to count from the moment
+  it saw the end of the start-split. While a USB drive was being read it saw that too late, lost about every fifth
+  answer, and macOS reset the keyboard again and again. It now counts from the microframe of the start-split, and an
+  answer that is still missed is no error, as on Linux.
 - Isochronous endpoints work only for full-speed devices behind the hub, which
   is what the audio codec is. High-speed ones are refused.
 - The root port never suspends.
@@ -1147,9 +1307,10 @@ files, which cannot be redistributed, so they are built on a Mac.
    until the display driver starts it. The driver then draws the same logo as
    Stage 1 ([boot_logo.hpp](../drivers/display/boot_logo.hpp)). It stays until
    macOS draws its own startup screen, as on HDMI boards.
-7. **Battery reporting.** The power source is untested on hardware. Compare
-   voltage, current and percentage with Linux, and check plugging, unplugging
-   and a low battery.
+7. **Battery reporting.** The percentage can stay at 100 while the batteries
+   drain. The gauge has no design capacity, so it doesn't count charge. Setting it
+   needs the capacity of the cells.
+   A low battery is untested.
 8. **Power-off ordering.** The storage-shutdown handshake must be bounded and
    safe if NVMe never answers; hardware PEK long-press remains the fallback.
    EEPROM `POWER_OFF_ON_HALT=1` exists; still verify whether AXP `0x32` bit 7

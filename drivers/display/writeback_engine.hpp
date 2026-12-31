@@ -13,8 +13,9 @@ struct WritebackResult {
 
 // Runs one composition at a time for one caller. On the uConsole nothing else uses the HVS.
 struct WritebackEngine {
-    // A frame of 1280x720 takes a few milliseconds even at half of the usual clock.
-    static constexpr uint32_t limit_us = 30000u, look_us = 5000u;
+    // A frame of 1280x720 takes 4.4 ms. While four cores copied memory it took up to 190 ms and stood still for
+    // 30 ms, but it went on. A late frame is better than none, so give up only on a block that has stopped.
+    static constexpr uint32_t still_us = 300000u, limit_us = 1000000u, look_us = 5000u;
 
     MmioRegion mop{};
     bool interrupts = false;
@@ -65,7 +66,8 @@ void WritebackEngine::irq_handler(OSObject *, void *, IOService *, int) noexcept
     g_hvs_d0 = stepping == 0x54u;
     if (!writeback::stop(g_hvs, mop, g_hvs_d0, []() noexcept { udelay(100u); })) return false;
     writeback::prepare(g_hvs, g_hvs_d0);
-    if (!interrupts)
+    if (interrupts) quiet_l2_intc(g_hvs_intc);   // after a sleep. run() unmasks its own line
+    else
         interrupts = register_l2_intc("/arm-io/hvs-intc", kHvsIntcPhys, kHvsIntId, writeback::interrupt,
                                       irq_handler, g_hvs_intc);
     return interrupts;
@@ -100,8 +102,14 @@ WritebackResult WritebackEngine::run(const writeback::List &list, writeback::Siz
     // The interrupt ends the wait. Look at the block now and then as well, so that a lost interrupt
     // delays a frame instead of dropping it.
     bool finished = false;
-    while (!finished && now_usec() - begin < limit_us) {
+    uint64_t moved = begin;
+    uint32_t line = ~0u;
+    while (!finished && now_usec() - moved < still_us && now_usec() - begin < limit_us) {
         wait(look_us);
+        if (const uint32_t at = mop.rd32(writeback::reg::progress); at != line) {
+            line = at;
+            moved = now_usec();
+        }
         result.interrupt = __atomic_load_n(&done, __ATOMIC_ACQUIRE) != 0u;
         // The busy bit means nothing right after the start.
         finished = result.interrupt || (now_usec() - begin >= look_us && !busy());
