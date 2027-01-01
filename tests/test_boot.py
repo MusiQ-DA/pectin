@@ -4,6 +4,7 @@ import os
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -28,6 +29,9 @@ class BootTool(unittest.TestCase):
 
         # Redirect only the test copies. Production has no command or path overrides.
         commands = ("diskutil", "ioreg", "sudo", "sync", "visudo", "id", "stat", "install")
+        if sys.platform == "linux":  # its ls has no access control entries to list
+            commands += ("ls",)
+            self.executable("ls", 'shift; exec /bin/ls -ld "$@"')
         for name in ("pectin-boot", "setup.sh"):
             src = (SOURCE / name).read_text()
             src = re.sub(r"/usr/local\b|/private\b", lambda m: str(self.base) + m[0], src)
@@ -42,6 +46,7 @@ class BootTool(unittest.TestCase):
         self.executable("stat", r'''
 case "$2" in
     %u) echo 0 ;;
+    %Lp) if [[ $(uname) == Linux ]]; then exec /usr/bin/stat -c %a "$3"; else exec /usr/bin/stat "$@"; fi ;;
     *) exec /usr/bin/stat "$@" ;;
 esac''')
         self.executable("install", 'shift 4; exec /usr/bin/install "$@"')

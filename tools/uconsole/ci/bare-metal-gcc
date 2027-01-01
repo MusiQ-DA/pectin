@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for aarch64-elf-gcc on Linux: Ubuntu's compiler without what it adds for programs on Linux.
+exec aarch64-linux-gnu-gcc -static -no-pie -fno-pic -fno-stack-protector -fno-stack-clash-protection \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=none -mno-outline-atomics -U_FORTIFY_SOURCE \
+    -Wl,--build-id=none "$@"

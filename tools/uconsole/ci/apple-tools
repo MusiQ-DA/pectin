@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Stands in for plutil and codesign on Linux, as far as Pectin's build and tests use them.
+
+linux.sh installs it under those names. codesign checks the hashes of a signature and prints its
+CDHash. It cannot sign, and it doesn't check who signed.
+"""
+import hashlib
+from pathlib import Path
+import plistlib
+import struct
+import sys
+
+ARCHES = {(0x0100000C, 0): "arm64", (0x0100000C, 2): "arm64e", (0x01000007, 3): "x86_64"}
+
+
+def plutil(args):
+    if args[0] != "-extract" or args[2] != "raw" or args[-1] != "-":
+        raise ValueError("Unsupported plutil command")
+    value = plistlib.loads(sys.stdin.buffer.read())
+    for key in args[1].split("."):
+        value = value[int(key)] if isinstance(value, list) else value[key]
+    kinds = {"string": str, "bool": bool, "integer": int, "array": list, "dictionary": dict}
+    kind = next(name for name, type_ in kinds.items() if isinstance(value, type_))
+    if "-expect" in args and args[args.index("-expect") + 1] != kind:
+        raise ValueError(f"Found {kind} at {args[1]}")
+    print(str(value).lower() if kind == "bool" else len(value) if kind in ("array", "dictionary") else value)
+
+
+def slices(data):
+    """Each architecture of a Mach-O file, with its bytes."""
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        for i in range(struct.unpack_from(">I", data, 4)[0]):
+            cpu, sub, offset, size, _ = struct.unpack_from(">5I", data, 8 + 20 * i)
+            yield ARCHES[cpu, sub & 0xFFFFFF], data[offset:offset + size]
+    elif data[:4] == b"\xcf\xfa\xed\xfe":
+        cpu, sub = struct.unpack_from("<2I", data, 4)
+        yield ARCHES[cpu, sub & 0xFFFFFF], data
+    else:
+        raise ValueError("Not a 64-bit Mach-O file")
+
+
+def code_directory(image):
+    at = 32
+    for _ in range(struct.unpack_from("<I", image, 16)[0]):
+        command, size = struct.unpack_from("<2I", image, at)
+        if command == 0x1D:  # LC_CODE_SIGNATURE
+            start, length = struct.unpack_from("<2I", image, at + 8)
+            blob = image[start:start + length]
+            magic, _, count = struct.unpack_from(">3I", blob)
+            index = dict(struct.unpack_from(">2I", blob, 12 + 8 * i) for i in range(count))
+            if magic != 0xFADE0CC0 or any(0x1000 <= slot < 0x1010 for slot in index):
+                raise ValueError("Unsupported signature")
+            parts = {slot: blob[o:o + struct.unpack_from(">I", blob, o + 4)[0]] for slot, o in index.items()}
+            return start, parts
+        at += size
+    raise ValueError("Not signed")
+
+
+def sealed(contents):
+    """The hashes that CodeResources has for the other files of the bundle."""
+    rules = plistlib.loads((contents / "_CodeSignature/CodeResources").read_bytes())["files2"]
+    found = {p.relative_to(contents).as_posix() for p in contents.rglob("*") if not p.is_dir()}
+    found = {p for p in found if p != "Info.plist" and not p.startswith(("_CodeSignature/", "MacOS/"))}
+    if found != set(rules):
+        raise ValueError("Files were added or removed")
+    for name, rule in rules.items():
+        if hashlib.sha256((contents / name).read_bytes()).digest() != rule["hash2"]:
+            raise ValueError(f"Changed resource {name}")
+
+
+def verify(image, contents):
+    start, parts = code_directory(image)
+    directory = parts[0]
+    _, _, _, _, hashes, _, special, pages, limit = struct.unpack_from(">9I", directory)
+    size, kind, _, shift = directory[36:40]
+    if (size, kind) != (32, 2) or limit != start or pages != -(-limit >> shift):
+        raise ValueError("Unsupported code directory")
+    expected = lambda slot: directory[hashes + 32 * slot:hashes + 32 * slot + 32]
+    for page in range(pages):
+        code = image[page << shift:min((page + 1) << shift, limit)]
+        if hashlib.sha256(code).digest() != expected(page):
+            raise ValueError(f"Changed code in page {page}")
+    others = {2: parts.get(2)}
+    if contents:
+        others[1] = (contents / "Info.plist").read_bytes()
+        others[3] = (contents / "_CodeSignature/CodeResources").read_bytes()
+    for slot, data in others.items():
+        if slot <= special and any(expected(-slot)) and (data is None or hashlib.sha256(data).digest() != expected(-slot)):
+            raise ValueError(f"Changed special slot {slot}")
+        if contents and slot in (1, 3) and (slot > special or not any(expected(-slot))):
+            raise ValueError(f"Special slot {slot} is not signed")
+
+
+def codesign(args):
+    path = Path(args[-1])
+    contents = path / "Contents" if path.is_dir() else None
+    if contents:
+        path = contents / "MacOS" / plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleExecutable"]
+    images = dict(slices(path.read_bytes()))
+    if args[0] == "--verify":
+        if contents:
+            sealed(contents)
+        for image in images.values():
+            verify(image, contents)
+    elif args[0].startswith("-d"):
+        image = images[args[args.index("--arch") + 1]]
+        digest = hashlib.sha256(code_directory(image)[1][0]).hexdigest()
+        print(f"Executable={path}\nCDHash={digest[:40]}", file=sys.stderr)
+    else:
+        raise ValueError("Only --verify and -d are supported")
+
+
+if __name__ == "__main__":
+    tool = Path(sys.argv[0]).name
+    try:
+        {"plutil": plutil, "codesign": codesign}[tool](sys.argv[1:])
+    except (ValueError, KeyError, IndexError, OSError, struct.error) as error:
+        sys.exit(f"{tool}: {error!r}")

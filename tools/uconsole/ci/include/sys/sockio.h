@@ -1,0 +1,22 @@
+#pragma once
+/* macOS's interface requests, for tests on Linux. See sys/sockio.h in Apple's SDK. */
+#undef SIOCSIFFLAGS
+#undef SIOCADDMULTI
+#undef SIOCDELMULTI
+#undef SIOCGIFMTU
+#undef SIOCSIFMTU
+#undef SIOCSIFMEDIA
+#undef SIOCGIFMEDIA
+#undef SIOCSIFLLADDR
+#undef SIOCGIFDEVMTU
+#undef SIOCGIFXMEDIA
+#define SIOCSIFFLAGS 0x80206910u
+#define SIOCADDMULTI 0x80206931u
+#define SIOCDELMULTI 0x80206932u
+#define SIOCGIFMTU 0xc0206933u
+#define SIOCSIFMTU 0x80206934u
+#define SIOCSIFMEDIA 0xc0206937u
+#define SIOCGIFMEDIA 0xc02c6938u
+#define SIOCSIFLLADDR 0x8020693cu
+#define SIOCGIFDEVMTU 0xc0206944u
+#define SIOCGIFXMEDIA 0xc02c6948u

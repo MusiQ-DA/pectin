@@ -2,8 +2,7 @@
 # compiles and tests the result, and publishes it as the branch uconsole-next. A person tests
 # that branch on a uConsole before it becomes uconsole-cm5. A failure opens an issue.
 #
-# Runs on Linux, because GitHub often has no free Mac. The few tests that need macOS are left to
-# the person who tests the branch: tools/uconsole/ci/check.sh runs them on a Mac.
+# Runs on Linux, because GitHub often has no free Mac.
 #
 # Uses no Apple software: it cannot build a bootable image, and publishes source only.
 name: Follow upstream

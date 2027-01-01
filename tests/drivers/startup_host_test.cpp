@@ -54,14 +54,19 @@ extern "C" void *kpi_IOMallocData(size_t size) {
 }
 
 // The slot of a finished image: empty as built, or filled by an installer. In code memory, as in the kernel.
+#ifdef __APPLE__
+#define SYMBOL(name) "_" name
+#else
+#define SYMBOL(name) name
+#endif
 #ifdef FILLED_SLOT
-#define SLOT_ENTRY "1f - _pectin_addon_slot"
+#define SLOT_ENTRY "1f - " SYMBOL("pectin_addon_slot")
 #else
 #define SLOT_ENTRY "0"
 #endif
-asm(".text\n.globl _pectin_addon_slot\n.p2align 12\n_pectin_addon_slot:\n"
+asm(".text\n.globl " SYMBOL("pectin_addon_slot") "\n.p2align 12\n" SYMBOL("pectin_addon_slot") ":\n"
     ".ascii \"" ADDON_SLOT_MAGIC "\"\n.long 0x10000, " SLOT_ENTRY ", 0, 0\n"
-    "1: b _addon_entry\n");
+    "1: b " SYMBOL("addon_entry") "\n");
 static uintptr_t released;
 static const uint8_t *monitor;
 static uint32_t monitor_display;

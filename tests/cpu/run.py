@@ -163,7 +163,9 @@ def deep_sleep(work):
                "-m", "512", "-smp", "4", serial=("-serial", "null", "-serial", "stdio"))
 
 
-with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as pool:
+# Most guests have four CPUs. Some tests watch one CPU overtake another, which a busy computer prevents.
+guests = max(1, (os.cpu_count() or 4) // 4)
+with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(guests) as pool:
     for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log, sleep, deep_sleep,
                             suspend_to_ram, key)):
         print(result)

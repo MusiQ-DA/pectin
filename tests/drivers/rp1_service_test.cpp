@@ -29,7 +29,11 @@ void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
 extern const uint64_t kpi_vtable_OSMetaClass[kpi::kVtableSlotsOSMetaClass + 2] = {};
 extern const uint64_t kpi_vtable_IOService[kpi::kVtableSlotsIOService + 2] = {};
 extern const OSMetaClass kpi_gMetaClass_IOPCIDevice;
+#ifdef __APPLE__
 asm(".data\n.globl _kpi_gMetaClass_IOPCIDevice\n.p2align 3\n_kpi_gMetaClass_IOPCIDevice: .quad 1\n.text\n");
+#else
+asm(".data\n.globl kpi_gMetaClass_IOPCIDevice\n.p2align 3\nkpi_gMetaClass_IOPCIDevice: .quad 1\n.text\n");
+#endif
 void kpi_OSMetaClass_ctor(OSMetaClass *, const char *, const OSMetaClass *, unsigned) {}
 void *kpi_OSMetaClass_preModLoad(const char *) { return &memory; }
 int kpi_OSMetaClass_postModLoad(void *) { return 0; }

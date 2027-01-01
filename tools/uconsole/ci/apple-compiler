@@ -1,10 +1,11 @@
 #!/bin/bash
-# Stands in for xcrun, clang and clang++ on Linux, so the tests written for Apple's tools run there.
+# Stands in for xcrun, cc, c++, clang and clang++ on Linux, so the tests written for Apple's tools run there.
 # linux.sh installs it under those names. LLVM_BIN is the folder of the real compiler.
 name=$(basename "$0")
 if [[ $name == xcrun ]]; then exec "$@"; fi
 [[ $name != c++ ]] || name=clang++
-real=${LLVM_BIN:-/usr/lib/llvm-20/bin}/$name
+[[ $name != cc ]] || name=clang
+real=${LLVM_BIN:-/usr/lib/llvm-apple/bin}/$name
 arguments=()
 link=()
 for argument in "$@"; do
@@ -17,8 +18,10 @@ for argument in "$@"; do
     fi
     arguments+=("$argument")
 done
-library=()
-[[ $name != clang++ ]] || library=(-stdlib=libc++)
+# macOS has these in its C library and its SDK, and more of its headers include stdlib.h.
+library=(-isystem /usr/local/include/apple)
+[[ " $* " == *" -c "* ]] || link+=(-Wl,--as-needed -luuid)
+[[ $name != clang++ ]] || library+=(-stdlib=libc++ -include cstdlib)
 # glibc marks memcpy's arguments as never null, macOS doesn't.
 exec "$real" "${library[@]}" "${arguments[@]}" "${link[@]}" \
     -Wno-missing-designated-field-initializers -fno-sanitize=nonnull-attribute

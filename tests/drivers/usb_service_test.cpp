@@ -40,11 +40,18 @@ template<class T> T *as(const void *p) { return static_cast<T *>(const_cast<void
 
 // The relay for interrupts lives in the hypervisor, which a test doesn't have: pretend that it agreed.
 void hypervisor_call(int, siginfo_t *, void *context) {
+#ifdef __APPLE__
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext->__ss;
     assert(*reinterpret_cast<uint32_t *>(__darwin_arm_thread_state64_get_pc(state)) == 0xd4000002);
     state.__x[0] = 0;
     __darwin_arm_thread_state64_set_pc_fptr(
         state, reinterpret_cast<void *>(__darwin_arm_thread_state64_get_pc(state) + 4));
+#else
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    assert(*reinterpret_cast<uint32_t *>(state.pc) == 0xd4000002);
+    state.regs[0] = 0;
+    state.pc += 4;
+#endif
 }
 } // namespace
 
@@ -150,8 +157,13 @@ void pectin_darwin_iolog_tramp(const char *, const uint64_t *, size_t) {}
 } // extern "C"
 
 // Only needed once a computer is connected
+#ifdef __APPLE__
+#define SYMBOL(name) "_" name
+#else
+#define SYMBOL(name) name
+#endif
 #define NEVER(name) \
-    extern "C" [[noreturn]] void never_##name() __asm__("_" #name); \
+    extern "C" [[noreturn]] void never_##name() __asm__(SYMBOL(#name)); \
     void never_##name() { assert(!#name); }
 NEVER(kpi_IODelay)
 NEVER(kpi_IOSleep)

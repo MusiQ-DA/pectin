@@ -1237,15 +1237,34 @@ them into the port, compiles the drivers, runs the host tests that need no Apple
 branch `uconsole-next`. `uconsole-next` is **not tested on a uConsole**. Build and try it, then move `uconsole-cm5` to it.
 A conflict or a failed test opens an issue instead. Resolve it by merging `upstream/main` into `uconsole-cm5` by hand.
 
-The check runs on Linux, because GitHub often has no free Mac. [linux.sh](../tools/uconsole/ci/linux.sh) installs LLVM and
-[stand-ins](../tools/uconsole/ci/apple-compiler) for Apple's compiler commands. Six tests need macOS: `run_bootdev_tests`,
-`run_nvstore_tests`, `run_ethernet_tests`, `run_startup_tests`, `run_usb_device_tests` and `test_boot`. The workflow
-leaves them out. Run [check.sh](../tools/uconsole/ci/check.sh) on a Mac before you move `uconsole-cm5`.
+The check runs on Linux, because GitHub often has no free Mac. [linux.sh](../tools/uconsole/ci/linux.sh) installs the
+compilers and [stand-ins](../tools/uconsole/ci) for the commands and headers of macOS that the tests use. Only
+`run_cpu_interface_tests` is left out: it compares Pectin's arithmetic with the processor it runs on.
 
 GitHub runs schedules only from the default branch, and turns them off in a repository without activity for 60 days.
 
 The workflow does not cover the size of the finished drivers, the bootable image or macOS itself. Those need the macOS
-files, which cannot be redistributed, so they are built on a Mac.
+files, which cannot be redistributed, so they are built on a computer of yours.
+
+## Building without a Mac
+
+[build.sh](../tools/uconsole/linux/build.sh) builds the kernel image, with all kernel drivers, and the startup code in a
+Linux container:
+
+```sh
+tools/uconsole/linux/build.sh UniversalMac_27.2.1_26B131_Restore.ipsw PectinMetal.bundle OUTPUT
+```
+
+It reads Apple's kernel from the IPSW, downloads Raspberry Pi's files and checks all of them as the build on a Mac does.
+The images are not identical to those of a Mac, because the compilers differ. Both start and sleep the same way.
+Container and uConsole are 64-bit Arm. Other computers are not tested.
+
+**These parts still need a Mac**, because Apple licenses its SDK for Apple computers only:
+
+- The Metal plug-in. Take a finished one, for example from `/Library/GPUBundles` of the uConsole. The kernel image accepts
+  exactly that one. Build a new one on a Mac after a change in [graphics/](../graphics) or [media/](../media).
+- The menu bar app for mobile data.
+- A new drive for the first installation, and Rosetta 2, which use macOS's disk and signing tools.
 
 ## Risks and open questions
 
