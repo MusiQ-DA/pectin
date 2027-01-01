@@ -158,6 +158,9 @@ main() {
     [[ $(field "$source_info" DeviceBlockSize) == 512 && $(field "$target_info" DeviceBlockSize) == 512 ]] ||
         fail "both drives need 512-byte blocks"
     old=$(tool show "/dev/r$source" "$size") || fail "cannot use the card in $source (see above)"
+    # A mounted volume, such as Debian's boot partition, keeps the drive busy.
+    diskutil unmountDisk "$target" >/dev/null || fail "a volume on $target is in use. Close what uses it."
+    trap "diskutil mountDisk $target >/dev/null 2>&1 || true" EXIT
     tool probe "/dev/r$target" || fail "no write access to $target. Allow Full Disk Access for Terminal, or for remote users under Remote Login."
 
     echo "From: $source, $(field "$source_info" MediaName), $(($(field "$source_info" TotalSize) / 1000000000)) GB (stays as it is)"
@@ -170,7 +173,7 @@ main() {
     grep -q 'AC Power' <<<"$(pmset -g ps)" || fail "connect the charger first"
     echo
     echo "EVERYTHING on $target will be erased, including any other system on it."
-    echo "The copy takes about half an hour. Quit your apps and do not use the uConsole meanwhile."
+    echo "A 128 GB card takes about half an hour. Quit your apps and do not use the uConsole meanwhile."
     read -r -p "Type ERASE $target to go on: " answer
     [[ $answer == "ERASE $target" ]] || fail "stopped, nothing was changed"
 
