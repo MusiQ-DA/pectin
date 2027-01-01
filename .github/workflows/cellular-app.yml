@@ -55,7 +55,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: macos-26-intel # Xcode builds for Arm here too, and the Arm Macs are in short supply
     timeout-minutes: 20
     permissions:
       contents: read
