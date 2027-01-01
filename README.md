@@ -20,6 +20,8 @@
 
 Pectin runs macOS directly on a Raspberry Pi 5, Compute Module 5 or Raspberry Pi 500+. No virtual machine. macOS runs from its own drive, so going back is as easy as unplugging it.
 
+> **This fork adds the ClockworkPi uConsole with a Compute Module 5.** Start with the [uConsole guide](tools/uconsole/README.md). The rest of this page is from [Cosmo’s Pectin](https://github.com/Cosmo/pectin), which doesn’t support the uConsole.
+
 Pectin is experimental. The results below cover **macOS 27.2.1 (26B131)**. [Get started](#getting-started) with a spare drive.
 
 ## All your ports

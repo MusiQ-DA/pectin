@@ -1,13 +1,35 @@
-# ClockworkPi uConsole (CM5) notes and Debian/Ubuntu backup tools
+# Pectin on the ClockworkPi uConsole (CM5)
 
-This fork runs **Pectin on the ClockworkPi uConsole with a Raspberry Pi Compute
-Module 5**. Upstream Pectin does not support the uConsole. This directory contains the safety tools for the Debian/Ubuntu NVMe installation
-that is currently on the device, plus the findings from investigating the port.
+This fork runs macOS on a uConsole with a Raspberry Pi Compute Module 5. Upstream Pectin does not support the uConsole.
+It is experimental, and tested on one uConsole with a CM5 Lite and the older display panel.
 
-## Status of uConsole support
+| Part | Status |
+| --- | --- |
+| Display, brightness, keyboard, trackball | Work |
+| Speakers, headphone jack, USB audio | Work |
+| Battery level, charging, power button | Work |
+| Wi-Fi, USB-A port | Work |
+| [Deep sleep](../../docs/uconsole.md#sleep) | Works. The power key wakes it. It takes about 1 W and lasts about 21 hours. |
+| Start from microSD or NVMe | Works |
+| [4G module](#use-the-4g-module) (SIM7600G-H) | Works for data. Roaming and a SIM with a PIN are untested. |
+| Newer display panel | Untested |
+| Compute Module 4 | Not supported, like in upstream Pectin |
 
-The built-in display, keyboard, trackball, brightness, battery, power button, speakers, headphone jack, USB audio and
-Wi-Fi work. The design, the choices and the open points are in [docs/uconsole.md](../../docs/uconsole.md).
+The design, the choices and the open points are in [docs/uconsole.md](../../docs/uconsole.md).
+
+## Install
+
+You need an Apple silicon Mac with Xcode and a microSD card with at least 32 GB. **Preparation erases the whole card.** Read the
+[installer guide](../prepare/README.md) first.
+
+```sh
+git clone https://github.com/MusiQ-DA/pectin.git
+cd pectin
+./pectin-prepare
+```
+
+Put the card into the uConsole and turn it on. The usual boot order tries the card before the NVMe drive, so a Linux
+installation there stays as it is and starts again without the card.
 
 ## Update an installation
 
