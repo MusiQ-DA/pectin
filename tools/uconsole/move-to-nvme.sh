@@ -12,8 +12,9 @@
 # macOS runs during the copy. A snapshot keeps every file as it was at the start, because APFS
 # does not reuse blocks that a snapshot holds. The start of the container is read first, right
 # after the snapshot. What the snapshot does not cover, APFS's own tables, carries checksums, and
-# fsck_apfs checks all of them at the end. The partition table is written only after the data,
-# so that an unfinished copy cannot start.
+# fsck_apfs checks all of them at the end. It also corrects the records of free space, which belong
+# to different moments in the copy. Nothing may write to the copy before that, so the partition
+# table is written only after the data, and hides macOS until the check is done.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 unset CDPATH
@@ -29,6 +30,7 @@ use strict; use warnings; use Fcntl; use Compress::Zlib ();
 use constant { SECTOR => 512, MIB => 1048576 };
 my %type = (store => 'F89ABB7A-0FAE-4FDF-8BE8-25943763B01B', boot => 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B',
             macos => '7C3457EF-0000-11AA-AA11-00306543ECAC', isc => '69646961-6700-11AA-AA11-00306543ECAC');
+my $hidden = '0FC63DAF-8483-4772-8E79-3D69D8477DE4';   # Linux data, which macOS leaves alone
 my @order = qw(store boot macos isc);
 sub guid { my $h = $_[0]; $h =~ tr/-//d; my @b = unpack 'C*', pack 'H*', $h; pack 'C*', @b[3,2,1,0,5,4,7,6,8..15] }
 sub text { my @b = unpack 'C*', $_[0]; uc sprintf '%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-'.('%02x'x6), @b[3,2,1,0,5,4,7,6,8..15] }
@@ -82,9 +84,10 @@ elsif ($action eq 'copy') { my ($source, $target, $size) = @ARGV; $| = 1;
             $crc = Compress::Zlib::crc32(get($out, $q[$i]{at} + $o, $n), $crc); $done += $n; $tell->('Read back') }
         $crc == $sum[$i] or die "\nthe NVMe drive did not keep what was written to partition ".($i + 1)."\n" }
     print "\n" }
-elsif ($action eq 'map') { my ($source, $target, $size) = @ARGV;
+elsif ($action eq 'map') { my ($source, $target, $size, @ids) = @ARGV;   # with identifiers: show macOS
     my @q = layout($size, partitions(disk($source, O_RDONLY))); my $last = $size / SECTOR - 1; my $table = '';
-    $_->{id} = fresh() for @q;
+    $q[$_]{id} = @ids ? guid($ids[$_]) : fresh() for 0 .. 3;
+    unless (@ids) { $q[$_]{type} = guid($hidden) for 2, 3 }
     $table .= pack('a16 a16 Q< Q< Q< a72', $_->{type}, $_->{id}, $_->{at} / SECTOR, ($_->{at} + $_->{size}) / SECTOR - 1, 0, $_->{name}) for @q;
     $table .= "\0" x (128 * 128 - length $table); my $disk = fresh();
     my $header = sub { my ($here, $other, $entries) = @_;
@@ -94,7 +97,7 @@ elsif ($action eq 'map') { my ($source, $target, $size) = @ARGV;
     $mbr .= "\0" x (510 - length $mbr) . "\x55\xaa";
     my $out = disk($target, O_RDWR);
     put($out, ($last - 32) * SECTOR, $table . $header->($last, 1, $last - 32));
-    put($out, 0, $mbr . $header->(1, $last, 2) . $table); print text($q[2]{id}), "\n" }
+    put($out, 0, $mbr . $header->(1, $last, 2) . $table); print join(' ', map { text($_->{id}) } @q), "\n" }
 else { die "unknown action\n" }
 PERL
 }
@@ -126,7 +129,7 @@ forget_snapshot() {
 }
 
 main() {
-    local action=${1:-move} root store source source_info target="" target_info="" size disks d info old new answer boot
+    local action=${1:-move} root store source source_info target="" target_info="" size disks d info old new answer boot ids
     [[ $# -le 1 && ( $action == move || $action == --check || $action == --grow ) ]] ||
         fail "usage: sudo $0 [--check | --grow]"
     [[ $EUID == 0 ]] || fail "run it with sudo"
@@ -198,16 +201,16 @@ main() {
     forget_snapshot
 
     echo "==> Making the copy startable"
-    new=$(tool map "/dev/r$source" "/dev/r$target" "$size")
+    ids=$(tool map "/dev/r$source" "/dev/r$target" "$size")
+    new=$(cut -d' ' -f3 <<<"$ids")
     for ((d = 0; d < 30; d++)); do
         [[ $(field "$(diskutil info -plist "${target}s3" 2>/dev/null)" DiskUUID) != "$new" ]] || break
         sleep 1
     done
     [[ $d -lt 30 ]] || { tool wipe "/dev/r$target" "$size"; fail "macOS did not accept the new partition table"; }
-    diskutil unmountDisk force "$target" >/dev/null 2>&1 || true
     echo "==> Checking the copied volumes"
+    fsck_apfs -y "/dev/r${target}s3" >/dev/null || true
     if ! fsck_apfs -n "/dev/r${target}s3"; then
-        diskutil unmountDisk force "$target" >/dev/null 2>&1 || true
         tool wipe "/dev/r$target" "$size"
         fail "the copy is not consistent, so it was made unusable. The card is unchanged. Run this again with all apps closed."
     fi
@@ -216,6 +219,8 @@ main() {
         tool wipe "/dev/r$target" "$size"
         fail "could not finish the copy, so it was made unusable. The card is unchanged."
     fi
+    # shellcheck disable=SC2086
+    tool map "/dev/r$source" "/dev/r$target" "$size" $ids >/dev/null
     trap - INT TERM HUP
 
     cat <<DONE
