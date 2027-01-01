@@ -376,7 +376,7 @@ because a handheld is put away for hours and has no other key that should wake i
 don't allow it, the uConsole uses the shallow [sleep](runtime.md#sleep) of every Pi instead. The display and the cores
 stop, everything else keeps its power, and the power key wakes it too.
 
-macOS started from NVMe is untested with it.
+It works with macOS on the microSD card and on the NVMe drive.
 
 [sleep.md](sleep.md) describes how it works on every board. This section has what differs here.
 
