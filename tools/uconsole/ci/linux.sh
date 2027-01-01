@@ -10,7 +10,7 @@ llvm=23 # as on the Mac
 install() { apt-get install -qy --no-install-recommends "$@"; }
 apt-get update -q
 install ca-certificates curl
-curl -fsSL --proto '=https' --retry 2 https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc
+curl -fsSL --proto '=https' --retry 5 --retry-all-errors --connect-timeout 20 https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc
 echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$llvm main" > /etc/apt/sources.list.d/llvm.list
 apt-get update -q
 install "clang-$llvm" "lld-$llvm" "llvm-$llvm" "libclang-rt-$llvm-dev" "libc++-$llvm-dev" "libc++abi-$llvm-dev" \
@@ -18,7 +18,7 @@ install "clang-$llvm" "lld-$llvm" "llvm-$llvm" "libclang-rt-$llvm-dev" "libc++-$
     python3 qemu-system-arm sudo uuid-dev xz-utils
 # Ubuntu's device tree compiler is too old for some of Raspberry Pi's overlays. Static, because QEMU brings the old library.
 dtc=$(mktemp -d)
-curl -fsSL --proto '=https' --retry 2 https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz -o "$dtc/dtc.tar.xz"
+curl -fsSL --proto '=https' --retry 5 --retry-all-errors --connect-timeout 20 https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz -o "$dtc/dtc.tar.xz"
 echo "23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d  $dtc/dtc.tar.xz" | sha256sum --quiet -c
 tar -xf "$dtc/dtc.tar.xz" --strip-components 1 -C "$dtc"
 make -s -C "$dtc" STATIC_BUILD=1 NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 PREFIX=/usr/local install-bin
