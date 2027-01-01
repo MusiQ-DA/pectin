@@ -724,7 +724,7 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    if (!pectin_addon_slot.entry) scaler::publish(resources);
+    scaler::publish(resources, !pectin_addon_slot.entry);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
