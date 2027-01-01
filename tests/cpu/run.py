@@ -27,7 +27,7 @@ def run(image, machine, expected, seconds, *options, serial=("-serial", "stdio")
     with subprocess.Popen(command, stdout=subprocess.PIPE) as vm, selectors.DefaultSelector() as poll:
         try:
             poll.register(vm.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + seconds
+            deadline = time.monotonic() + 4 * seconds  # only a guest that hangs needs that long
             line = b""
             while b"\n" not in line:
                 if not poll.select(max(0, deadline - time.monotonic())):
@@ -116,7 +116,7 @@ def suspend_to_ram(work):
              "-DFIRMWARE_TREE_RECORD_PA=0x5d001000UL"]
     subprocess.run([*flags, "-Os", "-DTARGET_PI5", "-DGICD_BASE=0x08000000", "-DGICC_BASE=0x08010000",
                     "-DPOWER_BASE=0x5f000000", "-DCORE_AFFINITY_SHIFT=0",
-                    "-DBOARD_AT(address)=(0x5e000000 + ((address) & 0xffffff))", "-T", shim / "resident.ld",
+                    "-DBOARD_AT(address)=(0x5e000000 + ((address) & 0xffffff))", "-DBOARD_PATIENCE=100", "-T", shim / "resident.ld",
                     "-Wl,--defsym=resident_base=0x40200000,--defsym=resident_bytes=65536",
                     shim / "cpu.S", shim / "el2.c", "-o", image], check=True)
     # EL2 runs with its data cache off, where the Pi can't do an atomic update. QEMU can.
@@ -164,7 +164,8 @@ def deep_sleep(work):
 
 
 # Most guests have four CPUs. Some tests watch one CPU overtake another, which a busy computer prevents.
-guests = max(1, (os.cpu_count() or 4) // 4)
+processors = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 4
+guests = max(1, processors // 4)
 with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(guests) as pool:
     for result in pool.map(lambda test: test(Path(directory)), (entry, fast_path, emulation, device_memory, panic_log, sleep, deep_sleep,
                             suspend_to_ram, key)):

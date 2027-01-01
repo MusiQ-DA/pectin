@@ -69,9 +69,12 @@ static _Noreturn void hold(uint64_t core) {
     __asm__ volatile("dsb sy");
     state->off[core] = 1;
     while (!state->entry[core]) {}
+    const uint64_t entry = state->entry[core], context = state->context[core];
     state->off[core] = 0;
+    __asm__ volatile("dsb sy");
+    state->entry[core] = 0; // the answer to CPU_ON, which could miss that off was 0 for a moment
     reset_core();
-    leave(state->entry[core], state->context[core], core);
+    leave(entry, context, core);
 }
 
 static _Noreturn void finish(const char *s) {
@@ -127,7 +130,7 @@ uint64_t call(uint64_t id, uint64_t a, uint64_t b, uint64_t c) {
         if (!state->off[a]) return PSCI_ALREADY_ON;
         state->context[a] = c;
         state->entry[a] = b;
-        while (state->off[a]) {}
+        while (state->entry[a]) {}
         return 0;
     case SYSTEM_SUSPEND64:
         for (unsigned i = 1; i < Cores; ++i)
@@ -159,6 +162,9 @@ uint64_t call(uint64_t id, uint64_t a, uint64_t b, uint64_t c) {
 void start(uint64_t core) {
     if (core == Cores) videocore();
     if (core) hold(core);
+    // CPU_ON for a core that is not here yet would say that it is on already, and EL2 would take it for parked.
+    for (unsigned i = 1; i < Cores; ++i)
+        while (!state->off[i]) {}
     state->clock[0] = 1800000000;
     state->clock[1] = KernelAlarm;
     BOARD(Mailbox + 0x18) = MailEmpty;

@@ -71,6 +71,10 @@ for log in "$logs"/merged.*_*.log; do
 done
 echo "tests: $passed passed"
 echo "not checked, they fail in upstream too: ${skipped[*]:-none}"
+for test in ${skipped[@]+"${skipped[@]}"}; do
+    echo "--- $test"
+    tail -5 "$logs/merged.$test.log"
+done
 # With nearly everything failing on both sides, the comparison says nothing.
 (( passed >= 45 )) || { echo "FAILED: too few tests ran"; broken=1; }
 exit "$broken"

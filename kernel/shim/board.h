@@ -58,10 +58,15 @@ enum {
     PinIsGpio = 5, PadInputPulledUp = 1 << 6 | 1 << 3 | 1 << 1, PadOutputOff = 1 << 7, HeaderPins = 28
 };
 
+// How much longer than the hardware needs, for a test whose hardware is a program on a busy computer.
+#ifndef BOARD_PATIENCE
+#define BOARD_PATIENCE 1
+#endif
+
 static inline int board_poll(uint64_t address, uint32_t mask, uint32_t value, uint32_t microseconds) {
     for (uint32_t waited = 0;; waited += 100) {
         if ((board_read(address) & mask) == value) return 1;
-        if (waited >= microseconds) return 0;
+        if (waited >= microseconds * BOARD_PATIENCE) return 0;
         board_wait(100);
     }
 }
