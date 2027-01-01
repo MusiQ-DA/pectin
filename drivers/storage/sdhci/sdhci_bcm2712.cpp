@@ -531,6 +531,40 @@ bool read_small_pio(uint32_t index, uint32_t parameter, uint32_t count, uint8_t 
     return command::execute(g_ctl.mmio, port, command::read(index, parameter, count), nullptr, bytes);
 }
 
+/* The host's side of 1.8 V signaling, with SDCLK stopped. clk: the clock register to go on with. */
+bool signal_at_1v8(uint32_t clk) noexcept {
+    gio_set_sd_rails(true, true);
+    uint16_t hc2 = g_ctl.mmio.rd16(kRegHostCtl2_16);
+    hc2 |= kHc2Sig1v8;
+    g_ctl.mmio.wr16(kRegHostCtl2_16, hc2);
+    udelay(6000u);  /* regulator-settling-time-us = 5000 + margin */
+
+    if ((g_ctl.mmio.rd16(kRegHostCtl2_16) & kHc2Sig1v8) == 0u) {
+        klog("[pectin:sd] HOST_CTL2 1.8V bit did not stick\n");
+        return false;
+    }
+
+    /* Re-enable SDCLK and wait >= 1 ms for DAT[3:0] to return HIGH */
+    g_ctl.mmio.wr32(kRegClockCtl, clk | 0x04u);
+    udelay(2000u);
+
+    bool dat_high = false;
+    for (const Deadline dl(10000ULL);;) {
+        if (((g_ctl.mmio.rd32(command::present) >> 20) & 0x0Fu) == 0x0Fu) {
+            dat_high = true;
+            break;
+        }
+        if (dl.expired()) break;
+        udelay(2u);
+    }
+    if (!dat_high) {
+        klog("[pectin:sd] DAT[3:0] did not return high at 1.8V (PSTATE=0x%08x)\n",
+             g_ctl.mmio.rd32(command::present));
+        return false;
+    }
+    return true;
+}
+
 /* SD 3.01 CMD11 3.3V -> 1.8V signaling switch (uses gio_aon pin 3 = 1) */
 bool switch_to_1v8_signaling() noexcept {
     uint32_t resp[4] = {};
@@ -556,36 +590,7 @@ bool switch_to_1v8_signaling() noexcept {
     }
 
     /* 2. Switch hardware 1.8V I/O regulator + SDHCI 1.8V Signaling Enable */
-    gio_set_sd_rails(true, true);
-    uint16_t hc2 = g_ctl.mmio.rd16(kRegHostCtl2_16);
-    hc2 |= kHc2Sig1v8;
-    g_ctl.mmio.wr16(kRegHostCtl2_16, hc2);
-    udelay(6000u);  /* regulator-settling-time-us = 5000 + margin */
-
-    if ((g_ctl.mmio.rd16(kRegHostCtl2_16) & kHc2Sig1v8) == 0u) {
-        klog("[pectin:sd] HOST_CTL2 1.8V bit did not stick\n");
-        return false;
-    }
-
-    /* 3. Re-enable SDCLK and wait >= 1 ms for DAT[3:0] to return HIGH */
-    g_ctl.mmio.wr32(kRegClockCtl, clk | 0x04u);
-    udelay(2000u);
-
-    bool dat_high = false;
-    for (const Deadline dl(10000ULL);;) {
-        if (((g_ctl.mmio.rd32(command::present) >> 20) & 0x0Fu) == 0x0Fu) {
-            dat_high = true;
-            break;
-        }
-        if (dl.expired()) break;
-        udelay(2u);
-    }
-    if (!dat_high) {
-        klog("[pectin:sd] CMD11 DAT[3:0] did not return high at 1.8V (PSTATE=0x%08x)\n",
-             g_ctl.mmio.rd32(command::present));
-        return false;
-    }
-    return true;
+    return signal_at_1v8(clk);
 }
 
 /* SDHCI v3.0 Hardware CMD19 64-byte Sampling Clock Tuning (for SDR104 / SDR50) */
@@ -1224,6 +1229,15 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     kpi_PE_parse_boot_argn("pectin_sdhci_mhz", &max_mhz, sizeof(max_mhz));
     if (g_ctl.speed_limit && (max_mhz <= 0 || unsigned(max_mhz) > g_ctl.speed_limit)) max_mhz = int(g_ctl.speed_limit);
     CardBus port;
+    /* Some boards, such as the uConsole, can't turn the slot off. After a sleep or a restart the card then still
+     * signals at 1.8 V and doesn't offer CMD11 again, so the host follows it. */
+    if (allow_uhs_1v8 && !g_ctl.uhs_1v8 && port.capabilities().low_voltage()) {
+        const uint32_t clk = g_ctl.mmio.rd32(kRegClockCtl);
+        g_ctl.mmio.wr32(kRegClockCtl, clk & ~0x04u);
+        if (!signal_at_1v8(clk)) return false;
+        g_ctl.uhs_1v8 = true;
+        klog("[pectin:sd] the card kept its power and 1.8 V signaling\n");
+    }
     const auto selected = bus::negotiate(port, g_ctl.uhs_1v8, max_mhz);
     if (selected.name) g_ctl.mode_name = selected.name;
     if (!selected.mhz) return false;

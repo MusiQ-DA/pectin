@@ -30,6 +30,7 @@ static void speeds() {
     for (unsigned i = 0; i != 256; ++i) {
         Card c;
         c.caps = {uint8_t(i), uint8_t(i)};
+        assert(c.caps.low_voltage() == bool(i & 0x1c));
         assert(c.caps.limit() == (i & 8 ? 3 : i & 4 ? 2 : i & 2 ? 1 : 0));
         auto r = bus::negotiate(c, true, 200);
         assert(r.mhz == (i & 8 ? 200 : i & 4 ? 100 : 50));

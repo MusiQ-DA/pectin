@@ -15,6 +15,8 @@ struct Capabilities {
         return 0;
     }
     constexpr bool supports(Mode choice) const { return access & (1u << choice); }
+    // A card names these modes only while it signals at 1.8 V. It does that until it loses its power.
+    constexpr bool low_voltage() const { return access & (1u << sdr50 | 1u << sdr104 | 1u << ddr50); }
 };
 
 constexpr uint16_t host_control(uint16_t old, Mode mode) {
